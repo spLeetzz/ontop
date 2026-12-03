@@ -7,3 +7,12 @@
 bot_logs.txt
 *.tmp
 bot_logs.txt.1
+command_log.txt
+command_log.txt.1
+# Landing page: keep its manifests, ignore build output and local state
+!landing/package.json
+!landing/package-lock.json
+!landing/tsconfig.json
+landing/node_modules/
+landing/dist/
+landing/shots/

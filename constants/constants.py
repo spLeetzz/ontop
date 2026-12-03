@@ -51,6 +51,9 @@ GROUP_LABELS2 = {
 MAX_GROUP_REGISTRATIONS = 2  # max groups a team can register in (open registration) = 1 lobby per group
 MAX_T3_GROUP_REGISTRATIONS = 1  # max groups a team can register in (T3 registration) = 1 lobby max per day
 
+# Command audit log: buffered in memory, written to command_log.txt this often
+COMMAND_LOG_FLUSH_MINUTES = 5
+
 # Cancel slot deadlines (IST, 24hr format), team can cancel until this time
 CANCEL_DEADLINES = {
     "A": "14:30", "B": "18:30",
@@ -68,8 +71,8 @@ REG_MESSAGE_ID = 1558362578642804807
 SCRIMS_INFO_MESSAGE_ID = 1354370354809929771
 FAQ_MESSAGE_ID = 1260069527538896997
 
-SPECIAL_SLOTS_LIMIT = 60
-SPECIAL_LOBBY_SIZE = 20
+SPECIAL_SLOTS_LIMIT = 54  # 3 T3 lobbies x 18 teams each
+SPECIAL_LOBBY_SIZE = 18
 special_registered_teams = {}
 special_registered_set = set()
 special_lobby_teams = [{} for _ in range(int(SPECIAL_SLOTS_LIMIT // SPECIAL_LOBBY_SIZE))]

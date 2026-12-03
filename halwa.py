@@ -20,6 +20,7 @@ from constants import constants
 import json
 import psutil
 import state_snapshot
+from command_log import CommandLog
 import sys
 
 # Mutable state (lobby_*_teams.json, lobby_details*.json, *.csv, snapshot) is
@@ -100,6 +101,9 @@ intents.message_content = True
 # Create a new instance of the Discord bot with command functionality
 bot = commands.Bot(command_prefix='-', intents=intents)
 
+# Buffered command audit log; flushed by command_log_flush_loop.
+command_log = CommandLog("command_log.txt")
+
 # ---------------------------------------------------------------------------
 # Shared UX / safety helpers
 # ---------------------------------------------------------------------------
@@ -125,6 +129,73 @@ def _atomic_write_json(path, data, indent=1):
         except Exception:
             pass
     os.replace(tmp, path)
+
+# ---------------------------------------------------------------------------
+# Audit trail: command log + Discord audit-log reasons
+# ---------------------------------------------------------------------------
+
+AUDIT_REASON_LIMIT = 512  # Discord rejects audit-log reasons longer than this
+
+def _audit_reason(actor, action):
+    """One-line reason for Discord's audit log: who did it and what they did."""
+    if actor is None:
+        who = "automatic"
+    else:
+        name = getattr(actor, "name", None) or str(actor)
+        uid = getattr(actor, "id", None)
+        who = f"{name} (id {uid})" if uid is not None else name
+    return f"{action} | by {who}"[:AUDIT_REASON_LIMIT]
+
+def _command_log_line(kind, user, channel, text):
+    ts = datetime.datetime.now(tz=constants.timezone).strftime("%Y-%m-%d %H:%M:%S %Z")
+    uname = getattr(user, "name", None) or str(user)
+    uid = getattr(user, "id", "?")
+    chname = getattr(channel, "name", "?")
+    chid = getattr(channel, "id", "?")
+    return f"{ts} | {kind} | {uname} ({uid}) | #{chname} ({chid}) | {text}"[:2000]
+
+def _flatten_options(options):
+    parts = []
+    for opt in options or []:
+        name = opt.get("name", "?")
+        if opt.get("options"):
+            parts.append(f"{name}:({_flatten_options(opt['options'])})")
+        else:
+            parts.append(f"{name}:{opt.get('value', '')}")
+    return " ".join(parts)
+
+@bot.listen("on_command")
+async def _log_prefix_command(ctx):
+    # Hybrid commands used as slash also fire on_command; on_interaction logs those.
+    if ctx.interaction is not None:
+        return
+    try:
+        text = (ctx.message.content or "").replace("\n", " ")
+        command_log.log(_command_log_line("prefix", ctx.author, ctx.channel, text))
+    except Exception as e:
+        print(f"[command-log] {e}")
+
+@bot.listen("on_interaction")
+async def _log_slash_command(interaction):
+    try:
+        if interaction.type != discord.InteractionType.application_command:
+            return
+        command = getattr(interaction, "command", None)
+        name = getattr(command, "qualified_name", None) or (interaction.data or {}).get("name", "?")
+        args = _flatten_options((interaction.data or {}).get("options"))
+        text = f"/{name}" + (f" {args}" if args else "")
+        command_log.log(_command_log_line("slash", interaction.user, interaction.channel, text))
+    except Exception as e:
+        print(f"[command-log] {e}")
+
+@tasks.loop(minutes=constants.COMMAND_LOG_FLUSH_MINUTES)
+async def command_log_flush_loop():
+    try:
+        written = await asyncio.to_thread(command_log.flush)
+        if written:
+            print(f"[command-log] flushed {written} entries")
+    except Exception as e:
+        print(f"[command-log] flush loop failed: {e}")
 
 def _has_bot_access(member):
     try:
@@ -995,8 +1066,8 @@ class PlayerSelectDropdown(discord.ui.Select):
             return await interaction.followup.send("That teammate isn't in the server right now. They need to rejoin first.", ephemeral=True)
         try:
             # Give first, then take: if Discord fails halfway, nobody ends up without the role.
-            await mate.add_roles(self.role, reason=f"IDP transfer from {user}")
-            await user.remove_roles(self.role, reason=f"IDP transfer to {mate}")
+            await mate.add_roles(self.role, reason=_audit_reason(user, f"IDP transfer: gave {self.role.name} to {mate}"))
+            await user.remove_roles(self.role, reason=_audit_reason(user, f"IDP transfer: passed {self.role.name} to {mate}"))
         except discord.errors.Forbidden:
             return await interaction.followup.send("I'm missing permission to change roles. Please ask a mod.", ephemeral=True)
         except Exception as e:
@@ -1044,7 +1115,8 @@ class AddTeamModal(discord.ui.Modal):
         if channel is None:
             return await interaction.followup.send("Couldn't find that lobby's IDP channel.", ephemeral=True)
         try:
-            await add_team_slotlist(self.team_input.value, self.member, channel, use_alt_lobby=self.is_t3)
+            await add_team_slotlist(self.team_input.value, self.member, channel,
+                                    use_alt_lobby=self.is_t3, actor=interaction.user)
         except AddTeamError as e:
             return await interaction.followup.send(f"Not added: {e}", ephemeral=True)
         await interaction.followup.send(f"\u2705 Added {self.team_input.value.strip()} ({self.member.mention}) to {channel.mention}.", ephemeral=True)
@@ -1224,8 +1296,7 @@ class FindTeamModal(discord.ui.Modal, title="Find a team"):
         if not hits:
             return await _safe_reply(interaction, f"No team matches `{self.query.value}`.", delete_after=60)
         embeds = [build_team_embed(r) for r in hits]
-        await _safe_reply(interaction, f"{len(hits)} match(es):" if len(hits) > 1 else None, embeds=embeds,
-                          allowed_mentions=discord.AllowedMentions.none())
+        await _safe_reply(interaction, f"{len(hits)} match(es):" if len(hits) > 1 else None, embeds=embeds)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         print(f"[find-team] {error}")
@@ -1367,7 +1438,7 @@ class LobbyDeskView(discord.ui.View):
         if action == "copy":
             return await _safe_reply(interaction, copy_names_text(lobby, is_t3))
         if action == "bookers":
-            return await _safe_reply(interaction, bookers_text(lobby, is_t3), allowed_mentions=discord.AllowedMentions.none())
+            return await _safe_reply(interaction, bookers_text(lobby, is_t3))
         if action == "reload":
             return await interaction.response.edit_message(embed=build_lobby_desk_embed(lobby, is_t3), view=LobbyDeskView(lobby, is_t3))
         if action == "resync":
@@ -1447,7 +1518,8 @@ class RemoveConfirmView(discord.ui.View):
             return await _safe_reply(interaction, "That needs a scrim manager role.", delete_after=20)
         await interaction.response.edit_message(content=f"Removing {self.team}...", view=None)
         ok, msg = await cancel_team_slot(self.team, self.lobby, self.is_t3, post_claim=post_claim,
-                                         by_label=f"a mod ({interaction.user.display_name})")
+                                         by_label=f"a mod ({interaction.user.display_name})",
+                                         actor=interaction.user)
         await interaction.edit_original_response(content=msg)
         if ok:
             try:
@@ -1491,7 +1563,7 @@ class PromoteSelect(discord.ui.Select):
         team = self.values[0]
         await interaction.response.edit_message(content=f"Promoting {team}...", view=None)
         try:
-            await share_lobby_results(self.lobby, team)
+            await share_lobby_results(self.lobby, team, actor=interaction.user)
             msg = f"\u2705 {team} promoted to Tier 3 and announced in group-{self.lobby}-idp."
         except Exception as e:
             print(f"[promote] {e}")
@@ -1634,10 +1706,9 @@ class LiftModal(discord.ui.Modal):
         except ValueError as e:
             return await interaction.followup.send(str(e), ephemeral=True)
         if not removed:
-            return await interaction.followup.send(f"No active {self.kind} found for {what}.", ephemeral=True,
-                                                   allowed_mentions=discord.AllowedMentions.none())
+            return await interaction.followup.send(f"No active {self.kind} found for {what}.", ephemeral=True)
         await interaction.followup.send(f"\u2705 Lifted {self.kind} for {what} ({removed} row(s) removed from the sheet).",
-                                        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                                        ephemeral=True)
         try:
             await bot.get_channel(constants.UPDATES_CHANNEL_ID).send(
                 f"{interaction.user.name} lifted {self.kind} for {what}", allowed_mentions=discord.AllowedMentions.none())
@@ -1897,7 +1968,7 @@ class ModPanelView(discord.ui.View):
 
     @discord.ui.button(label="Live status", emoji="\U0001f4ca", style=discord.ButtonStyle.primary, custom_id="modpanel:status", row=1)
     async def status(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await _safe_reply(interaction, embed=build_mod_status_embed(), allowed_mentions=discord.AllowedMentions.none())
+        await _safe_reply(interaction, embed=build_mod_status_embed())
 
     @discord.ui.button(label="Find team", emoji="\U0001f50e", style=discord.ButtonStyle.primary, custom_id="modpanel:find", row=1)
     async def find(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2336,7 +2407,8 @@ class CancelSlotConfirmView(discord.ui.View):
         await interaction.response.edit_message(content="Cancelling...", view=None)
         try:
             ok, msg = await cancel_team_slot(self.team_name, self.lobby_number, self.is_t3, post_claim=True,
-                                             enforce_deadline=True, by_label=interaction.user.display_name)
+                                             enforce_deadline=True, by_label=interaction.user.display_name,
+                                             actor=interaction.user)
         except Exception as e:
             print(f"[cancel] {e}")
             ok, msg = False, "Something went wrong while cancelling. Tap My status to check, then try again."
@@ -2350,7 +2422,7 @@ class CancelSlotConfirmView(discord.ui.View):
         await interaction.response.edit_message(content="OK, your slot is kept.", view=None)
 
 
-async def cancel_team_slot(team_name, lobby_number, is_t3, post_claim=True, enforce_deadline=False, by_label=""):
+async def cancel_team_slot(team_name, lobby_number, is_t3, post_claim=True, enforce_deadline=False, by_label="", actor=None):
     """Free a team's slot: CANCELLED placeholder in the same position, IDP role
     taken from the booker, slot list updated, and (optionally) a claim message
     posted. Used by a team's own Cancel Slot and by a mod's Remove team.
@@ -2395,7 +2467,8 @@ async def cancel_team_slot(team_name, lobby_number, is_t3, post_claim=True, enfo
                 holders[booker.id] = booker
             for member in holders.values():
                 try:
-                    await member.remove_roles(role)
+                    await member.remove_roles(role, reason=_audit_reason(
+                        actor, f"Removed {team_name} from {_reg_kind(is_t3)} Lobby {lobby_number}"))
                 except Exception as e:
                     print(f"Error removing IDP role: {e}")
 
@@ -2544,7 +2617,8 @@ async def claim_cancelled_slot(member, lobby_number, group, is_t3, team_name, cl
         role = discord.utils.get(bot.get_guild(constants.GUILD_ID).roles, name=role_name)
         if role:
             try:
-                await member.add_roles(role)
+                await member.add_roles(role, reason=_audit_reason(
+                    member, f"Claimed cancelled slot in {_reg_kind(is_t3)} Lobby {lobby_number} (Group {group})"))
             except Exception as e:
                 print(f"Error assigning IDP role: {e}")
 
@@ -2916,6 +2990,8 @@ async def on_ready():
     for _loop in (t3rulesreminder, t3rulesreminder2):
         if not _loop.is_running():
             _loop.start()
+    if not command_log_flush_loop.is_running():
+        command_log_flush_loop.start()
     try:
         _spawn(_boot_thread_sweep())  # non-blocking: on_ready doesn't wait for it
         if not flow_thread_sweeper.is_running():
@@ -3327,7 +3403,8 @@ async def clear_amateur(ctx):
             role = discord.utils.get(ctx.guild.roles, name=role_name)
             if role:
                 for member in role.members:
-                    await member.remove_roles(role)
+                    await member.remove_roles(role, reason=_audit_reason(
+                        ctx.author, f"Removed {role_name} via /clear_amateur"))
                     print(f"Removed {role_name} role from {member}")
 
         # Purge messages from channels
@@ -3534,7 +3611,8 @@ async def role_by_reply(ctx, role_id: int):
                 if not role:
                     await ctx.send("Invalid role ID. Make sure the role exists and I have permission to manage it.")
                     return
-                await user.add_roles(role)
+                await user.add_roles(role, reason=_audit_reason(
+                    ctx.author, f"Assigned {role.name} via /role_by_reply"))
             except discord.Forbidden:
                 await ctx.send(f"I don't have permission to assign roles to {user.mention}.")
             except discord.HTTPException as e:
@@ -3579,7 +3657,14 @@ async def inrole(ctx: commands.Context, role: discord.Role):
             await ctx.send(f"{role.name} has {len(lines)} members, too many to list here. Use `/inrole_csv {role.name}` for the full file.")
             return
         for chunk in chunks:
-            await ctx.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+            # Parse the mentions so names always render (suppressed mentions show
+            # as "unknown user" for anyone the viewer's client hasn't cached),
+            # but do not send push/desktop notifications for the whole list.
+            await ctx.send(
+                chunk,
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+                silent=True,
+            )
     except discord.HTTPException as e:
         await ctx.send(f"Couldn't send the message: {e}")
 
@@ -3726,7 +3811,7 @@ async def modpanel_error(ctx: commands.Context, error: commands.CommandError):
 @commands.has_any_role(*constants.roles_for_bot_access)
 async def add_team(ctx: commands.Context, team_name: str,member: discord.Member,channel: discord.TextChannel):
     try:
-        await add_team_slotlist(team_name,member,channel)
+        await add_team_slotlist(team_name,member,channel, actor=ctx.author)
         await ctx.send(f"{team_name} added in {channel.mention} by {ctx.author.name}")
     except AddTeamError as e:
         await ctx.send(f"Can't add {team_name}: {e}")
@@ -4152,7 +4237,8 @@ async def upload_results(interaction: discord.Interaction, results: str):
             try:
                 await share_lobby_results(
                     lobby_number=i,
-                    team_name=team
+                    team_name=team,
+                    actor=interaction.user
                 )
                 
                 await interaction.channel.send(f"Lobby {i} results updated: {team}")
@@ -4284,7 +4370,7 @@ async def is_clearlb_done_for_today():
         print(f"[clearlb-check] failed: {e}")
         return False
 
-async def clear_lobbies(purge_all=False, before_time=None, progress=None):
+async def clear_lobbies(purge_all=False, before_time=None, progress=None, actor=None):
     """Remove every IDP role and purge every IDP channel (last 24 h unless
     purge_all). Roles and channels are processed in parallel with a small
     limit; progress(text) is awaited with a short status when given."""
@@ -4321,7 +4407,7 @@ async def clear_lobbies(purge_all=False, before_time=None, progress=None):
     async def drop(member, role):
         async with sem:
             try:
-                await member.remove_roles(role, reason="daily lobby clear")
+                await member.remove_roles(role, reason=_audit_reason(actor, "Cleared lobby roles"))
             except Exception as e:
                 errors.append(f"{member}: {e}")
             done["roles"] += 1
@@ -4358,7 +4444,8 @@ async def clear_lb(ctx):
         await status.edit(content=f"Clearing lobbies... {text}")
 
     try:
-        roles, channels, errors = await clear_lobbies(before_time=ctx.message.created_at, progress=progress)
+        roles, channels, errors = await clear_lobbies(before_time=ctx.message.created_at, progress=progress,
+                                                      actor=ctx.author)
         tail = f" {len(errors)} item(s) failed, see logs." if errors else ""
         await status.edit(content=f"\u2705 Lobby channels (last 24 hrs) and roles are cleared now. {roles} roles removed, {channels} channels cleared.{tail}")
     except discord.Forbidden:
@@ -4476,7 +4563,11 @@ Please follow these steps to record your Point of View (POV) while playing BGMI:
 4. Before starting the match, ensure that both your in-game audio and your own voice (microphone) are being recorded.
 5. Play the match.
 6. After each match, make sure to show the list of background running apps and IMEI on your device.
-7. You need to repeat the above steps for every match you play."""
+7. You need to repeat the above steps for every match you play.
+
+Notes:
+- Result screenshot is mandatory, can be asked by the management.
+- For Kick request, Join VC."""
 
 async def _post_to_all_idp(text):
     """Post the same text in every Open and T3 IDP channel (T3 used to be skipped)."""
@@ -5246,10 +5337,12 @@ async def save_as_csv(teams_dict, csv_file, save_all_flag=False):
                 writer.writerow([user_id, team_name])
 
 # Function to assign role to a user
-async def assign_role(user, role_id):
+async def assign_role(user, role_id, actor=None):
     try:
         # Assign the role to the member
-        await user.add_roles(bot.get_guild(constants.GUILD_ID).get_role(role_id))
+        role = bot.get_guild(constants.GUILD_ID).get_role(role_id)
+        await user.add_roles(role, reason=_audit_reason(
+            actor, f"Assigned role {getattr(role, 'name', role_id)}"))
     except Exception as e:
         print(f"An error occurred while assigning role to user {user}: {e}")
 
@@ -5268,7 +5361,8 @@ async def assign_team_to_lobby(user, lobby_number, t3=False):
         )
 
     if lobby_role:
-        await user.add_roles(lobby_role)
+        await user.add_roles(lobby_role, reason=_audit_reason(
+            user, f"Booked {'T3' if t3 else 'Open'} Lobby {lobby_number} via registration"))
 
 class AddTeamError(Exception):
     """A mod add-team request that can't be done; the message says why."""
@@ -5319,7 +5413,7 @@ def get_lobby_teams(lobby_number, is_t3):
     except Exception:
         return mem_dict
 
-async def add_team_slotlist(team_name,member,channel, use_alt_lobby=None):
+async def add_team_slotlist(team_name,member,channel, use_alt_lobby=None, actor=None):
 
     team_name = str(team_name or "").strip()
     if not team_name:
@@ -5426,7 +5520,8 @@ async def add_team_slotlist(team_name,member,channel, use_alt_lobby=None):
         role = discord.utils.get(bot.get_guild(constants.GUILD_ID).roles, name=f"Group {channel_number} IDP")
     
     if role:
-        await member.add_roles(role)
+        await member.add_roles(role, reason=_audit_reason(
+            actor, f"Added {team_name} to {channel.name} via Add Team"))
 
     # Record it like a booking so claim limits see it, and persist.
     try:
@@ -5438,7 +5533,7 @@ async def add_team_slotlist(team_name,member,channel, use_alt_lobby=None):
         print(f"[add-team] record failed (non-fatal): {e}")
     return channel_number
 
-async def share_lobby_results(lobby_number, team_name):
+async def share_lobby_results(lobby_number, team_name, actor=None):
     with open(f"lobby_{lobby_number}_teams.json", 'r') as f:
         teams_json = json.load(f)
 
@@ -5446,7 +5541,8 @@ async def share_lobby_results(lobby_number, team_name):
 
         t3_role = discord.utils.get(bot.get_guild(constants.GUILD_ID).roles, name= f"T3 Verified")
         member = bot.get_guild(constants.GUILD_ID).get_member(user_id)
-        await member.add_roles(t3_role)
+        await member.add_roles(t3_role, reason=_audit_reason(
+            actor, f"Promoted {team_name} to T3 (Lobby {lobby_number})"))
 
         channel = discord.utils.get(bot.get_guild(constants.GUILD_ID).text_channels, name=f"group-{lobby_number}-idp")
 
@@ -5592,4 +5688,8 @@ if __name__ == "__main__":
     # Run the bot with the specified token
     # basicConfig above already logs to stderr (and so to bot_logs.txt);
     # log_handler=None stops discord.py adding a second handler (doubled lines).
-    bot.run(os.environ.get('DISCORD_TOKEN'), log_handler=None)
+    try:
+        bot.run(os.environ.get('DISCORD_TOKEN'), log_handler=None)
+    finally:
+        # Don't lose up to one flush interval of command entries on shutdown.
+        command_log.flush()
