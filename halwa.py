@@ -731,6 +731,11 @@ class GroupButton(discord.ui.Button):
             return await interaction.response.send_message(
                 f"Group {self.group} is full. Cancelled slots show up in this channel to claim.",
                 ephemeral=True, delete_after=30)
+        if len(constants.captcha_question_variables) < 5:
+            # Safety net: never construct the captcha modal from an empty list.
+            return await interaction.response.send_message(
+                "Registration is still starting. Tap the group again in a few seconds.",
+                ephemeral=True, delete_after=15)
         await interaction.response.send_modal(GroupCaptchaModal(self.group, team_name, self.is_t3))
 
 class GroupCaptchaModal(discord.ui.Modal):
@@ -2805,6 +2810,8 @@ class AmateurDetailsModal(discord.ui.Modal):
 def _captcha_problem(word, sum1, sum2, q=None):
     """None if the booking captcha is right, else a short line saying which part is off."""
     q = q or constants.captcha_question_variables
+    if len(q) < 5:
+        return "Registration is still starting. Close this and tap the group again in a few seconds."
     if str(word).strip().lower() != str(q[0]).lower():
         return f"The word didn't match (it's `{q[0]}`)."
     try:
@@ -3161,13 +3168,25 @@ async def start_registration(captcha_phrase: str):
     except Exception as e:
         print(f"[snapshot] pre-wipe snapshot failed (non-fatal): {e}")
 
+    # Fill the captcha BEFORE any view is re-enabled below. The T3 message is
+    # edited (buttons clickable) a few awaits before the Open reset finishes,
+    # and this list used to be cleared here but filled only at the end. A click
+    # in that gap hit GroupCaptchaModal with an empty list and raised
+    # "IndexError: list index out of range" on the captcha labels.
+    constants.captcha_question_variables[:] = [
+        captcha_phrase.lower().strip(),
+        random.randint(10, 99),
+        random.randint(10, 99),
+        random.randint(10, 99),
+        random.randint(10, 99),
+    ]
+
     constants.registered_set = set()
     constants.registered_teams.clear()
     constants.lobby_teams = [{} for _ in range(
         int(constants.SLOTS_LIMIT) // int(constants.LOBBY_SIZE)
     )]
     constants.disabled_status = False
-    constants.captcha_question_variables.clear()
 
     constants.special_registered_set = set()
     constants.special_registered_teams.clear()
@@ -3214,13 +3233,6 @@ async def start_registration(captcha_phrase: str):
     except discord.HTTPException as e:
         print(f"An error occurred while purging messages: {e}")
 
-    constants.captcha_question_variables.extend([
-        captcha_phrase.lower().strip(),
-        random.randint(10, 99),
-        random.randint(10, 99),
-        random.randint(10, 99),
-        random.randint(10, 99),
-    ])
     try:
         # allow_empty: this reset is intentional and the pre-wipe copy was taken
         # above. Without it the guard kept YESTERDAY's snapshot, so a crash or
