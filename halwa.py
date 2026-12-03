@@ -1289,7 +1289,7 @@ def build_team_embed(row):
     return e
 
 class FindTeamModal(discord.ui.Modal, title="Find a team"):
-    query = discord.ui.TextInput(label="Team name, @mention or user ID", max_length=100, required=True)
+    query = discord.ui.TextInput(label="Team name", max_length=100, required=True)
 
     async def on_submit(self, interaction: discord.Interaction):
         hits = _find_team_rows(self.query.value)
@@ -1301,6 +1301,32 @@ class FindTeamModal(discord.ui.Modal, title="Find a team"):
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         print(f"[find-team] {error}")
         await _safe_reply(interaction, f"Search failed: {error}")
+
+class FindTeamUserSelect(discord.ui.UserSelect):
+    def __init__(self):
+        super().__init__(placeholder="Pick a user to find their team", min_values=1, max_values=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        user = self.values[0]
+        hits = _find_team_rows(str(user.id))
+        if not hits:
+            return await _safe_reply(interaction, f"{user.mention} isn't on any registered team.", delete_after=60)
+        embeds = [build_team_embed(r) for r in hits]
+        await _safe_reply(interaction, f"Team for {user.mention}:" if len(hits) == 1 else f"{len(hits)} teams:",
+                          embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
+
+class FindTeamByNameButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Search by team name", style=discord.ButtonStyle.secondary, emoji="\U0001f50e")
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(FindTeamModal())
+
+class FindTeamView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+        self.add_item(FindTeamUserSelect())
+        self.add_item(FindTeamByNameButton())
 
 def _lobby_options():
     opts = [discord.SelectOption(label=f"Open Lobby {n}", value=f"open:{n}",
@@ -1684,12 +1710,97 @@ class LiftKindSelect(discord.ui.Select):
         ])
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(LiftModal(self.values[0]))
+        kind = self.values[0]
+        view = LiftTargetView(kind)
+        if not view.has_targets:
+            return await interaction.response.edit_message(content=f"No active {kind} right now.", view=None)
+        await interaction.response.edit_message(content=f"Pick the {kind} to lift:", view=view)
 
 class LiftView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=300)
         self.add_item(LiftKindSelect())
+
+def _lift_target_options(kind):
+    """Active bans/cooldowns/blacklists as select options, soonest ending first."""
+    guild = bot.get_guild(constants.GUILD_ID)
+    if kind == "blacklist":
+        until_map = {str(k).strip(): v for k, v in constants.blk_until.items()}
+        raw = []
+        for uid in constants.blk_users_list:
+            uid = str(uid).strip()
+            member = guild.get_member(int(uid)) if guild and uid.isdigit() else None
+            label = member.display_name if member else f"User {uid}"
+            raw.append((uid, label))
+    else:
+        source = constants.ban_until if kind == "ban" else constants.cd_until
+        until_map = {str(k).strip(): v for k, v in source.items()}
+        teams = constants.banned_team_list if kind == "ban" else constants.cd_team_list
+        raw = [(str(t).strip(), str(t).strip()) for t in teams if str(t).strip()]
+
+    def _expiry(value):
+        return until_map.get(value) or float("inf")
+
+    raw.sort(key=lambda pair: (_expiry(pair[0]), pair[1].lower()))
+    options = []
+    for value, label in raw[:25]:
+        desc = (_until_text(until_map.get(value)).strip() or "No end time recorded")[:100]
+        options.append(discord.SelectOption(label=label[:100], value=value[:100], description=desc))
+    return options
+
+class LiftTargetSelect(discord.ui.Select):
+    def __init__(self, kind):
+        self.kind = kind
+        options = _lift_target_options(kind)
+        self.has_targets = bool(options)
+        if not options:
+            options = [discord.SelectOption(label=f"No active {kind}", value="none")]
+        super().__init__(placeholder=f"Pick the {kind} to lift", options=options,
+                         disabled=not self.has_targets)
+
+    async def callback(self, interaction: discord.Interaction):
+        if not self.has_targets or self.values[0] == "none":
+            return await _safe_reply(interaction, f"No active {self.kind}.", delete_after=60)
+        await interaction.response.defer(ephemeral=True)
+        _ok, msg = await _lift_and_report(interaction, self.kind, self.values[0])
+        try:
+            await interaction.edit_original_response(content=msg, view=None)
+        except Exception:
+            await _safe_reply(interaction, msg)
+
+class LiftTypeInsteadButton(discord.ui.Button):
+    def __init__(self, kind):
+        super().__init__(label="Type it instead", style=discord.ButtonStyle.secondary, emoji="\u2328\ufe0f")
+        self.kind = kind
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(LiftModal(self.kind))
+
+class LiftTargetView(discord.ui.View):
+    def __init__(self, kind):
+        super().__init__(timeout=300)
+        self.target = LiftTargetSelect(kind)
+        self.add_item(self.target)
+        self.add_item(LiftTypeInsteadButton(kind))
+
+    @property
+    def has_targets(self):
+        return self.target.has_targets
+
+async def _lift_and_report(interaction, kind, target_text):
+    """Lift one restriction and announce it. Returns (ok, message)."""
+    try:
+        removed, what = await lift_restriction(kind, target_text)
+    except ValueError as e:
+        return False, str(e)
+    if not removed:
+        return False, f"No active {kind} found for {what}."
+    try:
+        await bot.get_channel(constants.UPDATES_CHANNEL_ID).send(
+            f"{interaction.user.name} lifted {kind} for {what}", allowed_mentions=discord.AllowedMentions.none())
+    except Exception:
+        pass
+    return True, f"\u2705 Lifted {kind} for {what} ({removed} row(s) removed from the sheet)."
 
 class LiftModal(discord.ui.Modal):
     def __init__(self, kind):
@@ -1701,19 +1812,8 @@ class LiftModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            removed, what = await lift_restriction(self.kind, self.target.value)
-        except ValueError as e:
-            return await interaction.followup.send(str(e), ephemeral=True)
-        if not removed:
-            return await interaction.followup.send(f"No active {self.kind} found for {what}.", ephemeral=True)
-        await interaction.followup.send(f"\u2705 Lifted {self.kind} for {what} ({removed} row(s) removed from the sheet).",
-                                        ephemeral=True)
-        try:
-            await bot.get_channel(constants.UPDATES_CHANNEL_ID).send(
-                f"{interaction.user.name} lifted {self.kind} for {what}", allowed_mentions=discord.AllowedMentions.none())
-        except Exception:
-            pass
+        _ok, msg = await _lift_and_report(interaction, self.kind, self.target.value)
+        await interaction.followup.send(msg, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         print(f"[lift] {error}")
@@ -1972,7 +2072,7 @@ class ModPanelView(discord.ui.View):
 
     @discord.ui.button(label="Find team", emoji="\U0001f50e", style=discord.ButtonStyle.primary, custom_id="modpanel:find", row=1)
     async def find(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(FindTeamModal())
+        await _safe_reply(interaction, "Find a team by user, or search by name:", view=FindTeamView(), delete_after=300)
 
     @discord.ui.button(label="Room ID", emoji="\U0001f3ae", style=discord.ButtonStyle.primary, custom_id="modpanel:room", row=1)
     async def room(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3586,7 +3686,7 @@ async def faq_error(ctx: commands.Context, error: commands.CommandError):
 
 @bot.hybrid_command(name="role_by_reply", description="Assign a specified role to all mentioned users in the replied message.")
 @commands.has_any_role(*constants.roles_for_bot_access)
-async def role_by_reply(ctx, role_id: int):
+async def role_by_reply(ctx, role: discord.Role):
     
     if ctx.interaction:
             await ctx.send("Please use this as a normal command not / command.")
@@ -3607,10 +3707,6 @@ async def role_by_reply(ctx, role_id: int):
         for user in mentioned_users:
             try:
 
-                role = discord.utils.get(ctx.guild.roles, id=role_id)
-                if not role:
-                    await ctx.send("Invalid role ID. Make sure the role exists and I have permission to manage it.")
-                    return
                 await user.add_roles(role, reason=_audit_reason(
                     ctx.author, f"Assigned {role.name} via /role_by_reply"))
             except discord.Forbidden:
