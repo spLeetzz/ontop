@@ -1313,7 +1313,7 @@ class FindTeamUserSelect(discord.ui.UserSelect):
             return await _safe_reply(interaction, f"{user.mention} isn't on any registered team.", delete_after=60)
         embeds = [build_team_embed(r) for r in hits]
         await _safe_reply(interaction, f"Team for {user.mention}:" if len(hits) == 1 else f"{len(hits)} teams:",
-                          embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
+                          embeds=embeds)
 
 class FindTeamByNameButton(discord.ui.Button):
     def __init__(self):
@@ -1797,7 +1797,9 @@ async def _lift_and_report(interaction, kind, target_text):
         return False, f"No active {kind} found for {what}."
     try:
         await bot.get_channel(constants.UPDATES_CHANNEL_ID).send(
-            f"{interaction.user.name} lifted {kind} for {what}", allowed_mentions=discord.AllowedMentions.none())
+            f"{interaction.user.name} lifted {kind} for {what}",
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            silent=True)
     except Exception:
         pass
     return True, f"\u2705 Lifted {kind} for {what} ({removed} row(s) removed from the sheet)."
@@ -1813,7 +1815,7 @@ class LiftModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         _ok, msg = await _lift_and_report(interaction, self.kind, self.target.value)
-        await interaction.followup.send(msg, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        await interaction.followup.send(msg, ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         print(f"[lift] {error}")
