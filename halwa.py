@@ -813,8 +813,7 @@ class GroupCaptchaModal(discord.ui.Modal):
                             lobby_dict = _lobbies(is_t3)[assigned_lobby - 1]
                             member_ids = {str(x).strip() for x in fresh_row[2::2] if x and str(x).strip()}
                             booker_ids = {str(v) for v in lobby_dict.values()}
-                            roster_overlap = any(member_ids & _team_member_ids(existing)
-                                                 for existing in lobby_dict)
+                            roster_overlap = _roster_overlaps_lobby(member_ids, lobby_dict)
                             if team_name in lobby_dict or str(user_id) in booker_ids or roster_overlap:
                                 outcome = "same_group"
                             else:
@@ -1032,6 +1031,25 @@ def _team_member_ids(team_name):
         if len(row) > 1 and row[1] == team_name:
             return {str(x).strip() for x in row[2::2] if x and str(x).strip()}
     return set()
+
+def _roster_overlaps_lobby(member_ids, lobby_teams):
+    """True if any of member_ids is already on a team in this lobby.
+
+    One pass over the cached sheet, stopping early on a hit or once every
+    lobby team has been checked, so the duplicate guard stays near-free.
+    """
+    if not member_ids:
+        return False
+    remaining = {name for name, booker in (lobby_teams or {}).items() if str(booker) != "cancelled"}
+    for row in (constants.cached_data or []):
+        if len(row) > 1 and row[1] in remaining:
+            ids = {str(x).strip() for x in row[2::2] if x and str(x).strip()}
+            if member_ids & ids:
+                return True
+            remaining.discard(row[1])
+            if not remaining:
+                break
+    return False
 
 class TransferIDPButton(discord.ui.Button):
     def __init__(self):
@@ -2747,8 +2765,7 @@ async def claim_cancelled_slot(member, lobby_number, group, is_t3, team_name, cl
         if team_name in lobby_data or str(member.id) in {str(v) for v in lobby_data.values()}:
             return False, "Your team already has a slot in this lobby."
         member_ids = {str(x).strip() for x in fresh_row[2::2] if x and str(x).strip()}
-        if any(member_ids & _team_member_ids(existing)
-               for existing, booker in lobby_data.items() if str(booker) != "cancelled"):
+        if _roster_overlaps_lobby(member_ids, lobby_data):
             return False, "Someone from your team already has a slot in this lobby."
 
         # replace the CANCELLED placeholder with the claiming team at the same position
