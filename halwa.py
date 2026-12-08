@@ -5810,7 +5810,7 @@ if __name__ == "__main__":
             try:
                 # On a fresh machine there is no local snapshot: pull the last
                 # cloud copy before on_ready loads state into memory.
-                runner.run(cloud_state.restore_if_newer())
+                runner.run(cloud_state.restore_on_startup())
             except Exception as e:
                 print(f"[cloud-state] restore failed (non-fatal): {e}")
 

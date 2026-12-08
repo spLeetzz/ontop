@@ -21,6 +21,7 @@ starts the bot:
 | `GOOGLE_APPLICATION_CREDENTIALS` | Yes | Path to the Google service-account key |
 | `STATE_DIR` | No | Directory for mutable state files; defaults to the app directory |
 | `STATE_CLOUD` | No | Set to `0` to disable the cloud state mirror |
+| `CLOUD_STATE_FORCE_RESTORE` | No | Set to `1` for one startup to restore cloud state even when local state looks newer |
 
 Keep `.env` and the Google key private, for example with mode `600`.
 
@@ -119,10 +120,21 @@ Pushes are debounced for about one second and run off the event loop. Local
 files are written first and remain authoritative; a Google Sheets failure
 does not block a booking.
 
+Each mirrored file is compressed and checksummed independently. If one file
+is damaged, it is skipped and the remaining valid files can still be
+restored; the older whole-bundle format is salvaged on a best-effort basis
+as well.
+
 On startup, the bot compares the cloud snapshot timestamp with the local
-snapshot. It restores the cloud copy only when the cloud copy is newer, or
-when no usable local snapshot exists. A normal restart therefore keeps its
-local state, while a fresh machine boots from the last mirrored state.
+snapshot. It restores the cloud copy when the cloud copy is newer, or when
+the local snapshot is missing or unusable. A normal restart therefore keeps
+its local state, while a fresh machine boots from the last mirrored state.
+Before cloud files replace existing local files, the overwritten files are
+kept as `*.precloudrestore.*` backups.
+
+If local registration state is readable but wrong, stop the bot, start it
+once with `CLOUD_STATE_FORCE_RESTORE=1`, confirm the restored state, and
+then remove that variable before normal operation.
 
 Secrets and logs are not mirrored. `.env`, the Google key, `bot_logs.txt`,
 and `command_log.txt` stay only on the machine running the bot.
@@ -138,6 +150,10 @@ and `command_log.txt` stay only on the machine running the bot.
    ```text
    [cloud-state] restored N file(s) from cloud (...)
    ```
+
+   If the replacement machine has a readable but wrong local snapshot,
+   start it once with `CLOUD_STATE_FORCE_RESTORE=1` instead, then unset
+   the variable.
 
 6. Check the registration and Mod Panel state before reopening registration.
 
