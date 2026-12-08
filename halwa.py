@@ -1008,9 +1008,9 @@ def _command_error_text(error, ctx=None):
 def _lobby_role_name(lobby, is_t3):
     return f"T3 G{lobby} IDP" if is_t3 else f"Group {lobby} IDP"
 
-def _is_open_idp_role_name(name):
-    """Only Open lobby roles can be transferred; T3 roles stay with the booker."""
-    return bool(re.fullmatch(r"Group \d+ IDP", name or ""))
+def _is_idp_role_name(name):
+    """Open (`Group N IDP`) and T3 (`T3 GN IDP`) lobby roles can be transferred."""
+    return bool(re.fullmatch(r"(?:Group \d+ IDP|T3 G\d+ IDP)", name or ""))
 
 def _team_member_ids(team_name):
     """Discord ids (as str) of everyone on this team, from the cached sheet."""
@@ -1027,15 +1027,13 @@ class TransferIDPButton(discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         user = interaction.user
         here = _lobby_from_channel_name(getattr(interaction.channel, "name", "") or "")
-        if here and here[1]:
-            return await interaction.followup.send(
-                "Role transfers are only for Open lobbies. In T3, the player who booked keeps the lobby role.", ephemeral=True)
-        held = [r for r in user.roles if _is_open_idp_role_name(r.name)]
-        if here and len(held) > 1:
-            held = [r for r in held if r.name == _lobby_role_name(*here)] or held
+        held = [r for r in user.roles if _is_idp_role_name(r.name)]
+        if here:
+            # Tapped in a lobby channel: only that lobby's role can be passed on.
+            held = [r for r in held if r.name == _lobby_role_name(*here)]
         if not held:
             return await interaction.followup.send(
-                "You don't have an Open lobby role to pass on. Only the player holding this lobby's IDP role can transfer it.", ephemeral=True)
+                "You don't have a lobby IDP role to pass on. Only the player holding this lobby's IDP role can transfer it, and only to a teammate.", ephemeral=True)
         if len(held) > 1:
             return await interaction.followup.send(
                 "You hold roles for more than one lobby. Tap this button in the lobby channel whose role you want to pass on.", ephemeral=True)
@@ -1067,7 +1065,22 @@ class PlayerSelectDropdown(discord.ui.Select):
         await interaction.response.defer(ephemeral=True)
         if self.role not in user.roles:
             return await interaction.followup.send(f"You don't hold {self.role.name} anymore, so there's nothing to transfer.", ephemeral=True)
-        mate = bot.get_guild(constants.GUILD_ID).get_member(int(self.values[0]))
+        # Re-check against the current roster: the team may have changed
+        # since the picker was shown, and only a teammate may receive it.
+        selected_id = str(self.values[0]).strip() if self.values else ""
+        try:
+            result = await isAlreadyEnrolled(user.id, used2returnrowwithmessage=True, ctx_is_in_team=True)
+        except Exception as e:
+            print(f"[transfer] {e}")
+            result = None
+        teammate_ids = set()
+        if result:
+            teammate_ids = {str(x).strip() for x in result[1][2::2] if x and str(x).strip()}
+        teammate_ids.discard(str(user.id))
+        if selected_id not in teammate_ids:
+            return await interaction.followup.send("That player isn't on your team anymore, so the role stays with you.", ephemeral=True)
+        guild = bot.get_guild(constants.GUILD_ID)
+        mate = guild.get_member(int(selected_id)) if guild else None
         if mate is None:
             return await interaction.followup.send("That teammate isn't in the server right now. They need to rejoin first.", ephemeral=True)
         try:
@@ -1164,10 +1177,9 @@ class AddTeamUserSelect(discord.ui.UserSelect):
         await _open_add_team_modal(interaction, lobby, is_t3, self.values[0])
 
 class IdpChannelTasksView(discord.ui.View):
-    def __init__(self, cancel_disabled=False, is_t3=False):
+    def __init__(self, cancel_disabled=False):
         super().__init__(timeout=None)
-        if not is_t3:  # T3 slots stay with the player who booked them
-            self.add_item(TransferIDPButton())
+        self.add_item(TransferIDPButton())
         self.add_item(ModToolsButton())
         self.add_item(CancelSlotButton(disabled=cancel_disabled))
 
@@ -3039,7 +3051,7 @@ async def on_ready():
         for k, v in list((constants.temp_json_dict2 or {}).items()):
             try:
                 message = await bot.get_channel(int(v[1])).fetch_message(int(v[0]))
-                await message.edit(view=IdpChannelTasksView(cancel_disabled=t3_cancel_disabled, is_t3=True))
+                await message.edit(view=IdpChannelTasksView(cancel_disabled=t3_cancel_disabled))
                 seen.add(f"t3-{k}")
             except Exception as e:
                 print(f"Got Exception {e} when dealing with live t3 lobby {k}")
@@ -3066,7 +3078,7 @@ async def on_ready():
                     continue
                 try:
                     message = await bot.get_channel(int(v[1])).fetch_message(int(v[0]))
-                    await message.edit(view=IdpChannelTasksView(cancel_disabled=t3_cancel_disabled, is_t3=True))
+                    await message.edit(view=IdpChannelTasksView(cancel_disabled=t3_cancel_disabled))
                 except Exception as e:
                     print(f"Got Exception {e} when dealing with lobby_details2 json file")
     except FileNotFoundError:
@@ -5671,9 +5683,8 @@ async def share_lobby_results(lobby_number, team_name, actor=None):
         await channel.send(f"Results updated in <#{constants.RESULTS_CHANNEL_ID}>\n\n{team_name} : <@{user_id}>\n\nPromoted to Tier 3.")
 
 
-def _slot_list_rules(is_t3, cancel_disabled):
-    transfer = ("" if is_t3 else
-                "\n5. Booker can't play? Tap Transfer IDP role to pass the lobby role to a teammate.")
+def _slot_list_rules(cancel_disabled):
+    transfer = "\n5. Booker can't play? Tap Transfer IDP role to pass the lobby role to a teammate."
     cancel = ("Cancel Slot opens once registration closes." if cancel_disabled
               else "Can't make it? Tap Cancel Slot before the cancel deadline below so another team can play.")
     return ("Rules\n"
@@ -5703,7 +5714,7 @@ async def send_slots_list(team_names, lobby_number, lobby_channel,edit_slots_lis
         slots_list_message += f"{formatted_index}. EMPTY\n"
 
     # Close the code block and send the slots list message to the lobby channel
-    slots_list_message += "```\n" + _slot_list_rules(use_alt_lobby, cancel_disabled)
+    slots_list_message += "```\n" + _slot_list_rules(cancel_disabled)
     group = get_group_for_lobby(int(lobby_number), use_alt_lobby)
     label = _group_label(group, use_alt_lobby) if group else ""
     sched = (constants.match_schedule_t3 if use_alt_lobby else constants.match_schedule).get(int(lobby_number), {})
@@ -5722,7 +5733,7 @@ async def send_slots_list(team_names, lobby_number, lobby_channel,edit_slots_lis
         if mem_entry:
             try:
                 message = await bot.get_channel(mem_entry[1]).fetch_message(mem_entry[0])
-                await message.edit(embed=embed,view=IdpChannelTasksView(cancel_disabled=cancel_disabled, is_t3=use_alt_lobby))
+                await message.edit(embed=embed,view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
                 return
             except Exception as e:
                 print(f"Got Exception {e} while fetchin' live slot list message for lobby {lobby_number}.")
@@ -5734,7 +5745,7 @@ async def send_slots_list(team_names, lobby_number, lobby_channel,edit_slots_lis
             if lobby_details_json and str(lobby_number) in lobby_details_json:
                 try:
                     message = await bot.get_channel(lobby_details_json[str(lobby_number)][1]).fetch_message(lobby_details_json[str(lobby_number)][0])
-                    await message.edit(embed=embed,view=IdpChannelTasksView(cancel_disabled=cancel_disabled, is_t3=use_alt_lobby))
+                    await message.edit(embed=embed,view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
                     # adopt into memory so later live edits hit it
                     mem_dict[lobby_number] = [message.id, message.channel.id]
                     return
@@ -5759,7 +5770,7 @@ async def send_slots_list(team_names, lobby_number, lobby_channel,edit_slots_lis
     await lobby_channel.send(f"{ping} Your slot list is up above. Room IDs will be posted in this channel.\n\nEvery player's IGN must include your team tag, or they get kicked from the room. Playing from a new ID is fine, as long as it has the tag.")
     try:
         if add_button:
-            await message.edit(view=IdpChannelTasksView(cancel_disabled=cancel_disabled, is_t3=use_alt_lobby))
+            await message.edit(view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
     except Exception as e:
         print(e)
     
