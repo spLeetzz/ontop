@@ -93,6 +93,45 @@ claim JSON files are also written atomically. `/start` keeps the previous
 day in `state_snapshot.prewipe.json`; "Backup now" writes
 `state_snapshot.manual-<time>.json` and sends it to you.
 
+## Cloud state mirror
+
+The same state is mirrored to a hidden `_bot_state` tab in the existing
+Google Sheets file (`GOOGLE_SHEET_ID`). This uses the service account the bot
+already needs, so there is no extra account, credential or paid service.
+
+| What | When |
+| --- | --- |
+| `state_snapshot.json` | after every booking, cancel, claim, mod add, reset |
+| `cancelled_slots.json` | same |
+| `lobby_*_teams.json`, `alt_lobby_*_teams.json`, `lobby_details*.json`, `mod_panel.json` | same |
+| `timestamps.csv`, `registered_teams.csv`, `special_registered_teams.csv` | same |
+
+The bundle is zlib-compressed, base64-encoded, and split across cells because
+Sheets limits a cell to 50,000 characters. Pushes are debounced by about a
+second and retried while Google is unreachable. They run in a worker thread:
+a Sheets outage never blocks a booking, and local files are always written
+first and stay authoritative.
+
+On startup, before `on_ready` loads state, the bot pulls the cloud copy only
+when it is newer than the local snapshot, or when the machine has no local
+snapshot. A normal restart therefore keeps its newer local state; a fresh
+machine bootstraps from the last cloud copy. To turn the mirror off (for a
+local test), set `STATE_CLOUD=0`.
+
+### Recovering on a new machine
+
+1. Clone this repo and create `.venv`, then `pip install -r requirements.txt`.
+2. Restore `.env` and the Google service-account key from your password
+   manager or encrypted backup. These are secrets and are **not** in the
+   cloud state tab.
+3. Start the bot normally (`systemctl start ontop-bot`, or `python halwa.py`).
+   The log should show `[cloud-state] restored N file(s) from cloud (...)`.
+4. Keep the old machine stopped: Discord allows one gateway session per token.
+
+A hard power loss can lose at most the last debounce window (about one
+second) of cloud state; everything already written locally is safe, and the
+next successful push brings the cloud copy up to date.
+
 ## Bans, cooldowns, blacklist
 
 Rows are `[key, start_unix, duration_seconds, ...]`. Expired rows are ignored

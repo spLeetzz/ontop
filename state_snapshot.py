@@ -20,6 +20,16 @@ import os
 
 SNAPSHOT_VERSION = 1
 
+# Optional callback fired after a successful unsuffixed snapshot save. Used by
+# the cloud mirror; it must never make a local save fail.
+_save_hook = None
+
+
+def set_save_hook(hook):
+    """Register a callable to run after each successful current-state save."""
+    global _save_hook
+    _save_hook = hook
+
 
 def _state_dir():
     """Directory holding mutable registration state.
@@ -129,6 +139,11 @@ def save_state_snapshot(suffix=None, allow_empty=False):
             except Exception:
                 pass
         os.replace(tmp, path)
+        if not suffix and _save_hook is not None:
+            try:
+                _save_hook()
+            except Exception as e:
+                print(f"[snapshot] save hook failed (non-fatal): {e}")
     except Exception as e:
         print(f"[snapshot] save failed (non-fatal): {e}")
 

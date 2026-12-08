@@ -20,6 +20,7 @@ from constants import constants
 import json
 import psutil
 import state_snapshot
+import cloud_state
 from command_log import CommandLog
 import sys
 
@@ -2913,6 +2914,12 @@ async def on_ready():
 
     if not _snapshot_loaded:
         _snapshot_loaded = True
+        if cloud_state.enabled():
+            try:
+                # Mirror every booking/cancel/claim to the hidden cloud tab.
+                state_snapshot.set_save_hook(cloud_state.request_push)
+            except Exception as e:
+                print(f"[cloud-state] hook setup failed (non-fatal): {e}")
         try:
             state_snapshot.load_state_snapshot()
         except Exception as e:
@@ -2921,6 +2928,11 @@ async def on_ready():
             bot.add_view(ModPanelView())  # persistent mod panel buttons survive restarts
         except Exception as e:
             print(f"[modpanel] add_view failed (non-fatal): {e}")
+        if cloud_state.enabled():
+            try:
+                cloud_state.request_push()  # seed/refresh the cloud copy on boot
+            except Exception as e:
+                print(f"[cloud-state] boot push failed (non-fatal): {e}")
 
     await bot.tree.sync()  # For both text and slash commands
 
@@ -5794,7 +5806,14 @@ if __name__ == "__main__":
 
     with asyncio.Runner() as runner:
         runner.run(init_sheet())
-        
+        if cloud_state.enabled():
+            try:
+                # On a fresh machine there is no local snapshot: pull the last
+                # cloud copy before on_ready loads state into memory.
+                runner.run(cloud_state.restore_if_newer())
+            except Exception as e:
+                print(f"[cloud-state] restore failed (non-fatal): {e}")
+
     # Run the bot with the specified token
     # basicConfig above already logs to stderr (and so to bot_logs.txt);
     # log_handler=None stops discord.py adding a second handler (doubled lines).
@@ -5803,3 +5822,5 @@ if __name__ == "__main__":
     finally:
         # Don't lose up to one flush interval of command entries on shutdown.
         command_log.flush()
+        # Best effort: the last local save may still be inside the debounce.
+        cloud_state.flush()
