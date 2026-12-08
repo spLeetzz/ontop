@@ -253,7 +253,7 @@ export function App() {
           <figure className="chapter__shot chapter__shot--term" id="ops-demo">
             <Ops />
             <figcaption>
-              <span>adity.app</span>
+              <span>your server</span>
               <span>watchdog + auto-update</span>
             </figcaption>
           </figure>

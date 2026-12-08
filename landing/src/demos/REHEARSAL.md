@@ -30,7 +30,7 @@ Captured stills: hero poster (reduced), enrollment, slots, results, ops — all 
 Review (fresh eye): not run — the loop's gate passed on both widths; every captured frame was read (hero-film.png, hero-390d.png, all four scene stills, both page screenshots at 1440/390/1600)
 Assumptions:
 - T3 facts from the repo: 60 slots (20/lobby), groups A/B/C at 3/7/9 PM, registration at 12:00, captcha at the door, IDP slot lists, T3 results channel
-- The faux data is invented-but-plausible: roster (Velocity), points table, history; the ops terminal quotes the real deploy shape from `DEPLOY.md` (systemd service, OpenShip watchdog + updater, `8e21e1d`)
+- The faux data is invented-but-plausible: roster (Velocity), points table, history; the ops terminal is illustrative (systemd service, watchdog + updater)
 - The bot name/avatar are a plain teal disc with a crosshair, inspired by the bot's own 0x229db7 embed color; no real logo, no invented brand glyph
 Unresolved:
 - The wide hero bleeds off the right edge of its stage and the bottom, by design (`window bleeds off two edges, one gutter`), which is why those words are `clipped:` — only the trail edge of the window crosses the crop; every word and control is whole
