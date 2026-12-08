@@ -787,30 +787,44 @@ class GroupCaptchaModal(discord.ui.Modal):
                 # Closed (full, auto-close or /break) while the captcha was open.
                 # Booking now would land after the lobby files were written.
                 outcome = "closed"
-            elif (self.team_name, self.group) in reg_set:
-                outcome = "same_group"
-            elif _groups_booked(self.team_name, is_t3) >= _max_groups(is_t3):
-                outcome = "limit"
             else:
-                for lobby in group_lobbies:
-                    if int(_free_slots(lobby, is_t3)) > 0:
-                        assigned_lobby = lobby
-                        break
-                if not assigned_lobby:
-                    outcome = "full"
+                # Re-derive the team from the fresh roster row: the name captured
+                # at button-tap time can be stale after a rename/update, and
+                # booking under both names puts one roster in a lobby twice.
+                fresh = await isAlreadyEnrolled(user_id, used2returnrowwithmessage=True)
+                if not fresh:
+                    outcome = "changed"
                 else:
-                    row = await isAlreadyEnrolled(user_id, used2returnrow=True)
-                    if not row:
-                        outcome = "changed"
+                    fresh_row = fresh[1]
+                    team_name = fresh_row[1]
+                    self.team_name = team_name
+                    if (team_name, self.group) in reg_set:
+                        outcome = "same_group"
+                    elif _groups_booked(team_name, is_t3) >= _max_groups(is_t3):
+                        outcome = "limit"
                     else:
-                        _reg_teams(is_t3)[self.team_name] = row
-                        reg_set.add((self.team_name, self.group))
-                        lobby_dict = _lobbies(is_t3)[assigned_lobby - 1]
-                        lobby_dict[self.team_name] = user_id
-                        slot_no = list(lobby_dict.keys()).index(self.team_name) + 3
-                        # Persist before anything slow (role, slot list edit): a crash
-                        # after this point can no longer lose a confirmed booking.
-                        state_snapshot.save_state_snapshot()
+                        for lobby in group_lobbies:
+                            if int(_free_slots(lobby, is_t3)) > 0:
+                                assigned_lobby = lobby
+                                break
+                        if not assigned_lobby:
+                            outcome = "full"
+                        else:
+                            lobby_dict = _lobbies(is_t3)[assigned_lobby - 1]
+                            member_ids = {str(x).strip() for x in fresh_row[2::2] if x and str(x).strip()}
+                            booker_ids = {str(v) for v in lobby_dict.values()}
+                            roster_overlap = any(member_ids & _team_member_ids(existing)
+                                                 for existing in lobby_dict)
+                            if team_name in lobby_dict or str(user_id) in booker_ids or roster_overlap:
+                                outcome = "same_group"
+                            else:
+                                _reg_teams(is_t3)[team_name] = fresh_row[2::2]
+                                reg_set.add((team_name, self.group))
+                                lobby_dict[team_name] = user_id
+                                slot_no = list(lobby_dict.keys()).index(team_name) + 3
+                                # Persist before anything slow (role, slot list edit): a crash
+                                # after this point can no longer lose a confirmed booking.
+                                state_snapshot.save_state_snapshot()
 
         if outcome == "closed":
             return await interaction.followup.send(
@@ -2648,7 +2662,7 @@ class ClaimSlotButton(discord.ui.Button):
     async def callback(self, interaction: discord.Interaction):
         user = interaction.user
         team_name = await validate_registration(user)
-        reason = await _booking_block_reason(user, team_name, False)
+        reason = await _booking_block_reason(user, team_name, self.is_t3)
         if reason:
             return await interaction.response.send_message(reason, ephemeral=True, delete_after=60)
         # No time check for claims: if the message is there and the click is
@@ -2704,6 +2718,15 @@ async def claim_cancelled_slot(member, lobby_number, group, is_t3, team_name, cl
         if not slot_entry:
             return False, "This slot has already been claimed by someone else."
 
+        # Re-derive the team from the fresh roster row: the name captured when
+        # the confirm view was shown can be stale after a rename/update, and
+        # claiming under it can put one roster in the lobby twice.
+        fresh = await isAlreadyEnrolled(member.id, used2returnrowwithmessage=True)
+        if not fresh:
+            return False, "Couldn't find your team anymore. Tap the claim button again."
+        fresh_row = fresh[1]
+        team_name = fresh_row[1]
+
         # enforce the per-day limit: a team at the limit can't claim more
         if is_t3:
             if (team_name, group) in constants.special_registered_set:
@@ -2720,6 +2743,13 @@ async def claim_cancelled_slot(member, lobby_number, group, is_t3, team_name, cl
                 lobby_data = json.load(f)
         except FileNotFoundError:
             return False, "Lobby data not found."
+
+        if team_name in lobby_data or str(member.id) in {str(v) for v in lobby_data.values()}:
+            return False, "Your team already has a slot in this lobby."
+        member_ids = {str(x).strip() for x in fresh_row[2::2] if x and str(x).strip()}
+        if any(member_ids & _team_member_ids(existing)
+               for existing, booker in lobby_data.items() if str(booker) != "cancelled"):
+            return False, "Someone from your team already has a slot in this lobby."
 
         # replace the CANCELLED placeholder with the claiming team at the same position
         cancel_key = slot_entry.get("cancel_key")
