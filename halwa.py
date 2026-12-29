@@ -2443,27 +2443,32 @@ async def refresh_live_slot_list(lobby_number, is_t3=False):
     booking, edits it after that. Cancel stays disabled until close.
     Reads teams from memory (authoritative during registration). Never raises.
     """
+    use_alt = bool(is_t3)
     try:
+        # Registration already closed while this booking was finishing role
+        # assignment: finalize_registration() owns the final slot list with
+        # Cancel Slot enabled, so never overwrite it with cancel_disabled=True.
+        if not _reg_open(use_alt):
+            return
         if is_t3:
             idx = int(lobby_number) - 1
             if idx < 0 or idx >= len(constants.special_lobby_teams):
                 return
             team_names = list(constants.special_lobby_teams[idx].keys())
             channel_name = f"t3-idp-{lobby_number}"
-            use_alt = True
         else:
             idx = int(lobby_number) - 1
             if idx < 0 or idx >= len(constants.lobby_teams):
                 return
             team_names = list(constants.lobby_teams[idx].keys())
             channel_name = f"group-{lobby_number}-idp"
-            use_alt = False
         idp_channel = discord.utils.get(bot.get_guild(constants.GUILD_ID).channels, name=channel_name)
         if not idp_channel:
             return
         await send_slots_list(
             team_names, int(lobby_number), idp_channel,
             edit_slots_list=True, use_alt_lobby=use_alt, cancel_disabled=True,
+            live_update=True,
         )
     except Exception as e:
         print(f"[live-slots] refresh failed lobby {lobby_number} (non-fatal): {e}")
@@ -3268,6 +3273,12 @@ async def start_registration(captcha_phrase: str):
     _now_ts = time.time()
     constants.reg_started_at = {"open": _now_ts, "t3": _now_ts}
     constants.late_attempts = {"open": 0, "t3": 0}
+    # Clear yesterday's slot list message IDs before re-enabling booking buttons
+    # so the first booking of the day never 404s or races on stale IDs.
+    constants.temp_json_dict.clear()
+    constants.temp_json_dict2.clear()
+    _atomic_write_json('lobby_details.json', {})
+    _atomic_write_json('lobby_details2.json', {})
 
     try:
         await bot.get_channel(constants.SPECIAL_REGISTRATION_CHANNEL_ID).purge(check=lambda m: m.id != constants.SPECIAL_REG_MESSAGE_ID, limit=100)
@@ -3296,10 +3307,6 @@ async def start_registration(captcha_phrase: str):
         ).fetch_message(constants.REG_MESSAGE_ID)
 
         await message.edit(view=RegistrationView2())
-
-        _atomic_write_json('lobby_details.json', {})
-
-        _atomic_write_json('lobby_details2.json', {})
 
     except discord.HTTPException as e:
         print(f"An error occurred while purging messages: {e}")
@@ -3459,8 +3466,9 @@ async def finalize_registration(is_t3, reason="closed"):
                 print(f"[close] timestamps csv failed (non-fatal): {e}")
 
         try:
-            _atomic_write_json('lobby_details2.json' if is_t3 else 'lobby_details.json',
-                               constants.temp_json_dict2 if is_t3 else constants.temp_json_dict)
+            raw_details = constants.temp_json_dict2 if is_t3 else constants.temp_json_dict
+            norm_details = {str(k): v for k, v in (raw_details or {}).items()}
+            _atomic_write_json('lobby_details2.json' if is_t3 else 'lobby_details.json', norm_details)
         except Exception as e:
             print(f"[close] lobby details write failed (non-fatal): {e}")
         try:
@@ -5742,90 +5750,105 @@ def _slot_list_rules(cancel_disabled):
             f"{transfer}\n"
             f"Full schedule: Tier-3 Schedule button in <#{constants.INFO_CHANNEL_ID}>.")
 
-async def send_slots_list(team_names, lobby_number, lobby_channel,edit_slots_list=  False, add_button = True, use_alt_lobby = False, cancel_disabled = False):
-    # Prepare the slots list message
-    slots_list_message = "```yaml\n"
-    
-    # Add the first two slots as "EMPTY" and "RESERVED"
-    slots_list_message += f"01. EMPTY\n"
-    slots_list_message += f"02. EMPTY\n"
+_slot_list_locks = {}
 
-    # Add the team names to the slots list
-    for i, team_name in enumerate(team_names, start=3):
-        formatted_index = f"{i:02}"  # Ensure two-digit format
-        slots_list_message += f"{formatted_index}. {team_name}\n"
+def _slot_list_lock(lobby_number, use_alt_lobby):
+    key = (bool(use_alt_lobby), int(lobby_number))
+    lock = _slot_list_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _slot_list_locks[key] = lock
+    return lock
 
-    # Add the remaining slots as "RESERVED"
-    for i in range(len(team_names) + 3, 26):
-        formatted_index = f"{i:02}"  # Ensure two-digit format
-        slots_list_message += f"{formatted_index}. EMPTY\n"
+async def send_slots_list(team_names, lobby_number, lobby_channel, edit_slots_list=False, add_button=True, use_alt_lobby=False, cancel_disabled=False, live_update=False):
+    lobby_key = str(int(lobby_number))
+    async with _slot_list_lock(lobby_number, use_alt_lobby):
+        if live_update and not _reg_open(use_alt_lobby):
+            return
+        # Prepare the slots list message
+        slots_list_message = "```yaml\n"
+        
+        # Add the first two slots as "EMPTY" and "RESERVED"
+        slots_list_message += f"01. EMPTY\n"
+        slots_list_message += f"02. EMPTY\n"
 
-    # Close the code block and send the slots list message to the lobby channel
-    slots_list_message += "```\n" + _slot_list_rules(cancel_disabled)
-    group = get_group_for_lobby(int(lobby_number), use_alt_lobby)
-    label = _group_label(group, use_alt_lobby) if group else ""
-    sched = (constants.match_schedule_t3 if use_alt_lobby else constants.match_schedule).get(int(lobby_number), {})
-    title = f"{'T3 ' if use_alt_lobby else ''}GROUP {lobby_number} SLOTS LIST" + (f"  \u00b7  {label}" if label else "")
-    embed = discord.Embed(title=title, description=slots_list_message, color=0x229db7)
-    if sched:
-        embed.add_field(name="Matches today", value=_match_lines(sched), inline=False)
-        deadline = get_lobby_cancel_deadline(int(lobby_number), use_alt_lobby)
-        if deadline:
-            embed.add_field(name="Cancel closes", value=_when(deadline), inline=False)
+        # Add the team names to the slots list
+        for i, team_name in enumerate(team_names, start=3):
+            formatted_index = f"{i:02}"  # Ensure two-digit format
+            slots_list_message += f"{formatted_index}. {team_name}\n"
 
-    if edit_slots_list:
-        # Prefer in-memory ids (live during registration); fall back to disk file.
+        # Add the remaining slots as "RESERVED"
+        for i in range(len(team_names) + 3, 26):
+            formatted_index = f"{i:02}"  # Ensure two-digit format
+            slots_list_message += f"{formatted_index}. EMPTY\n"
+
+        # Close the code block and send the slots list message to the lobby channel
+        slots_list_message += "```\n" + _slot_list_rules(cancel_disabled)
+        group = get_group_for_lobby(int(lobby_number), use_alt_lobby)
+        label = _group_label(group, use_alt_lobby) if group else ""
+        sched = (constants.match_schedule_t3 if use_alt_lobby else constants.match_schedule).get(int(lobby_number), {})
+        title = f"{'T3 ' if use_alt_lobby else ''}GROUP {lobby_number} SLOTS LIST" + (f"  \u00b7  {label}" if label else "")
+        embed = discord.Embed(title=title, description=slots_list_message, color=0x229db7)
+        if sched:
+            embed.add_field(name="Matches today", value=_match_lines(sched), inline=False)
+            deadline = get_lobby_cancel_deadline(int(lobby_number), use_alt_lobby)
+            if deadline:
+                embed.add_field(name="Cancel closes", value=_when(deadline), inline=False)
+
         mem_dict = constants.temp_json_dict2 if use_alt_lobby else constants.temp_json_dict
-        mem_entry = mem_dict.get(lobby_number) or mem_dict.get(str(lobby_number))
-        if mem_entry:
-            try:
-                message = await bot.get_channel(mem_entry[1]).fetch_message(mem_entry[0])
-                await message.edit(embed=embed,view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
-                return
-            except Exception as e:
-                print(f"Got Exception {e} while fetchin' live slot list message for lobby {lobby_number}.")
-        json_file_name = 'lobby_details2.json' if use_alt_lobby else 'lobby_details.json'
-        try:
-            with open(json_file_name, 'r') as f:
-                lobby_details_json = json.load(f)
-
-            if lobby_details_json and str(lobby_number) in lobby_details_json:
+        if edit_slots_list:
+            # Prefer in-memory ids (live during registration); fall back to disk file.
+            mem_entry = mem_dict.get(lobby_key) or mem_dict.get(int(lobby_number))
+            if mem_entry:
                 try:
-                    message = await bot.get_channel(lobby_details_json[str(lobby_number)][1]).fetch_message(lobby_details_json[str(lobby_number)][0])
-                    await message.edit(embed=embed,view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
-                    # adopt into memory so later live edits hit it
-                    mem_dict[lobby_number] = [message.id, message.channel.id]
+                    message = await bot.get_channel(mem_entry[1]).fetch_message(mem_entry[0])
+                    await message.edit(embed=embed, view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
+                    mem_dict.pop(int(lobby_number), None)
+                    mem_dict[lobby_key] = [message.id, message.channel.id]
                     return
                 except Exception as e:
-                    print(f"Got Exception {e} while fetchin' slot list message for lobby {lobby_number}.")
-            else:
-                print(f"Lobby {lobby_number} not found in {json_file_name}, creating new message instead.")
-        except FileNotFoundError:
-            print(f"{json_file_name} not found, creating new message instead.")
-        except Exception as e:
-            print(f"Error reading {json_file_name}: {e}, creating new message instead.")
+                    print(f"Got Exception {e} while fetchin' live slot list message for lobby {lobby_number}.")
+            json_file_name = 'lobby_details2.json' if use_alt_lobby else 'lobby_details.json'
+            try:
+                with open(json_file_name, 'r') as f:
+                    lobby_details_json = json.load(f)
 
-    message = await lobby_channel.send(embed=embed)
-    
-    # Use the appropriate role name based on which lobby system
-    if use_alt_lobby:
-        lobby_role = discord.utils.get(bot.get_guild(constants.GUILD_ID).roles, name=f"T3 G{lobby_number} IDP")
-    else:
-        lobby_role = discord.utils.get(bot.get_guild(constants.GUILD_ID).roles, name=f"Group {lobby_number} IDP")
-    
-    ping = lobby_role.mention if lobby_role else ""
-    await lobby_channel.send(f"{ping} Your slot list is up above. Room IDs will be posted in this channel.\n\nEvery player's IGN must include your team tag, or they get kicked from the room. Playing from a new ID is fine, as long as it has the tag.")
-    try:
-        if add_button:
-            await message.edit(view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
-    except Exception as e:
-        print(e)
-    
-    # Use the appropriate dictionary based on the parameter
-    if use_alt_lobby:
-        constants.temp_json_dict2[lobby_number] = [message.id, lobby_channel.id]
-    else:
-        constants.temp_json_dict[lobby_number] = [message.id, lobby_channel.id]
+                if lobby_details_json and lobby_key in lobby_details_json:
+                    try:
+                        message = await bot.get_channel(lobby_details_json[lobby_key][1]).fetch_message(lobby_details_json[lobby_key][0])
+                        await message.edit(embed=embed, view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
+                        # adopt into memory so later live edits hit it
+                        mem_dict.pop(int(lobby_number), None)
+                        mem_dict[lobby_key] = [message.id, message.channel.id]
+                        return
+                    except Exception as e:
+                        print(f"Got Exception {e} while fetchin' slot list message for lobby {lobby_number}.")
+                else:
+                    print(f"Lobby {lobby_number} not found in {json_file_name}, creating new message instead.")
+            except FileNotFoundError:
+                print(f"{json_file_name} not found, creating new message instead.")
+            except Exception as e:
+                print(f"Error reading {json_file_name}: {e}, creating new message instead.")
+
+        message = await lobby_channel.send(embed=embed)
+        
+        # Use the appropriate role name based on which lobby system
+        if use_alt_lobby:
+            lobby_role = discord.utils.get(bot.get_guild(constants.GUILD_ID).roles, name=f"T3 G{lobby_number} IDP")
+        else:
+            lobby_role = discord.utils.get(bot.get_guild(constants.GUILD_ID).roles, name=f"Group {lobby_number} IDP")
+        
+        ping = lobby_role.mention if lobby_role else ""
+        await lobby_channel.send(f"{ping} Your slot list is up above. Room IDs will be posted in this channel.\n\nEvery player's IGN must include your team tag, or they get kicked from the room. Playing from a new ID is fine, as long as it has the tag.")
+        try:
+            if add_button:
+                await message.edit(view=IdpChannelTasksView(cancel_disabled=cancel_disabled))
+        except Exception as e:
+            print(e)
+        
+        # Store under string key so JSON serialization never creates duplicate int/str entries.
+        mem_dict.pop(int(lobby_number), None)
+        mem_dict[lobby_key] = [message.id, lobby_channel.id]
 
 async def init_sheet():
 
