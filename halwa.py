@@ -1216,6 +1216,316 @@ class IdpChannelTasksView(discord.ui.View):
         self.add_item(CancelSlotButton(disabled=cancel_disabled))
 
 # ---------------------------------------------------------------------------
+# BGMI AIR players: one thread per team in each lobby IDP channel, named
+# "captain {team}". The starter mentions only that team's captain. Captains
+# pick teammates by IGN in a multi-select (or None), one-time only: answering
+# locks the components. Every answer is appended to bgmi_air_answers.csv
+# and posted as CSV rows in #bot-workspace.
+# ---------------------------------------------------------------------------
+
+_BGMI_AIR_MARKER = "AIR-PICKER-V1"
+_BGMI_AIR_CSV_HEADER = ["date", "lobby_type", "lobby", "team", "captain_dc_id", "captain",
+                        "submitted_at", "player_ign", "player_bgmi_uid", "player_discord_id"]
+
+
+def _bgmi_air_roster(row):
+    roster = []
+    for dc, ign in zip(row[2::2], row[3::2]):
+        dc = str(dc or "").strip()
+        if dc:
+            roster.append((dc, str(ign or "").strip() or f"Player {len(roster) + 1}"))
+    return roster
+
+
+def _bgmi_air_uid_maps():
+    by_dc, by_ign = {}, {}
+    try:
+        with open("player_discord_ids.csv", newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                dc = str(r.get("discord_id") or "").strip()
+                uid = str(r.get("bgmi_uid") or "").strip()
+                ign = str(r.get("ign") or "").strip()
+                if dc and uid:
+                    by_dc[dc] = uid
+                if ign and uid:
+                    by_ign[_norm_team_name(ign)] = uid
+    except Exception:
+        pass
+    return by_dc, by_ign
+
+
+def _bgmi_air_team_row(team):
+    for row in (constants.cached_data or []):
+        if len(row) > 1 and _norm_team_name(row[1]) == _norm_team_name(team):
+            return row
+    return None
+
+
+def _bgmi_air_roster_with_uid(team):
+    row = _bgmi_air_team_row(team)
+    if not row:
+        return []
+    by_dc, by_ign = _bgmi_air_uid_maps()
+    return [(dc, ign, by_dc.get(dc) or by_ign.get(_norm_team_name(ign)) or "")
+            for dc, ign in _bgmi_air_roster(row)]
+
+
+def _bgmi_air_key(date_str, lobby, is_t3, team):
+    return f"{date_str}|{'t3' if is_t3 else 'open'}-{lobby}|{_norm_team_name(team)}"
+
+
+def _load_bgmi_air_latest():
+    try:
+        with open("bgmi_air_answers.json", "r", encoding="utf-8") as fh:
+            latest = json.load(fh)
+        return latest if isinstance(latest, dict) else {}
+    except Exception:
+        return {}
+
+
+def _bgmi_air_already_answered(lobby, is_t3, team):
+    today = datetime.datetime.now(local_tz).date().isoformat()
+    return _bgmi_air_key(today, lobby, is_t3, team) in _load_bgmi_air_latest()
+
+
+def _save_bgmi_air_answer(lobby, is_t3, team, captain, picks):
+    now = datetime.datetime.now(local_tz)
+    entry = {
+        "date": now.date().isoformat(),
+        "submitted_at": now.isoformat(timespec="seconds"),
+        "lobby": int(lobby),
+        "is_t3": bool(is_t3),
+        "team": team,
+        "captain_id": str(captain.id),
+        "captain": str(captain),
+        "players": [{"discord_id": dc, "ign": ign, "bgmi_uid": uid} for dc, ign, uid in picks],
+    }
+    latest = _load_bgmi_air_latest()
+    latest[_bgmi_air_key(entry["date"], lobby, is_t3, team)] = entry
+    tmp = "bgmi_air_answers.json.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(latest, fh, indent=1, ensure_ascii=False)
+    os.replace(tmp, "bgmi_air_answers.json")
+    with open("bgmi_air_answers.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    write_header = not os.path.exists("bgmi_air_answers.csv") or os.path.getsize("bgmi_air_answers.csv") == 0
+    with open("bgmi_air_answers.csv", "a", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh, lineterminator="\n")
+        if write_header:
+            writer.writerow(_BGMI_AIR_CSV_HEADER)
+        for row_line in _bgmi_air_csv_lines(entry):
+            writer.writerow(row_line)
+    try:
+        cloud_state.request_push()
+    except Exception:
+        pass
+    return entry
+
+
+def _bgmi_air_csv_lines(entry):
+    base = [entry["date"], "T3" if entry["is_t3"] else "Open", entry["lobby"], entry["team"],
+            entry["captain_id"], entry["captain"], entry["submitted_at"]]
+    if entry["players"]:
+        return [base + [p["ign"], p["bgmi_uid"], p["discord_id"]] for p in entry["players"]]
+    return [base + ["NONE", "", ""]]
+
+
+def _bgmi_air_csv_text(entry):
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(_BGMI_AIR_CSV_HEADER)
+    for row_line in _bgmi_air_csv_lines(entry):
+        writer.writerow(row_line)
+    return out.getvalue().strip("\n")
+
+
+async def _log_bgmi_air_answer(entry):
+    try:
+        channel = bot.get_channel(constants.BGMI_AIR_LOG_CHANNEL_ID)
+        if channel is None:
+            channel = await bot.fetch_channel(constants.BGMI_AIR_LOG_CHANNEL_ID)
+        await channel.send(_bgmi_air_csv_text(entry)[:1900], allowed_mentions=discord.AllowedMentions.none())
+        return True
+    except Exception as e:
+        print(f"[bgmi-air] CSV log to #bot-workspace failed (answer is saved on disk): {e}")
+        return False
+
+
+def _bgmi_air_team_from_channel(channel):
+    name = getattr(channel, "name", "") or ""
+    return name[len("captain "):].strip() if name.lower().startswith("captain ") else None
+
+
+async def _bgmi_air_context(user, lobby, is_t3, team):
+    """(canonical team, roster, booker id) if user is this team's captain in
+    this lobby (booker, or IDP transferee on the roster), else (None, why)."""
+    if not any(r.name == _lobby_role_name(lobby, is_t3) for r in getattr(user, "roles", []) or []):
+        return None, f"Only captains holding {_lobby_role_name(lobby, is_t3)} can answer for this lobby."
+    lobby_teams = get_lobby_teams(lobby, is_t3) or {}
+    canonical = booker = None
+    for name, booker_id in lobby_teams.items():
+        if _norm_team_name(name) == _norm_team_name(team) and str(booker_id) != "cancelled":
+            canonical, booker = name, booker_id
+            break
+    if canonical is None:
+        return None, f"{team} isn't in this lobby today."
+    roster = _bgmi_air_roster_with_uid(canonical)
+    if not roster:
+        return None, f"Couldn't find {canonical}'s roster. Ask a mod."
+    if str(user.id) != str(booker) and str(user.id) not in {dc for dc, _ign, _uid in roster}:
+        return None, f"Only {canonical}'s captain can answer for {canonical}."
+    return (canonical, roster, booker), None
+
+
+async def _submit_bgmi_air(interaction, lobby, is_t3, team, picks, view=None):
+    await interaction.response.defer(ephemeral=True)
+    ctx, err = await _bgmi_air_context(interaction.user, lobby, is_t3, team)
+    if err:
+        return await interaction.followup.send(err, ephemeral=True)
+    team, roster, _booker = ctx
+    if _bgmi_air_already_answered(lobby, is_t3, team):
+        return await interaction.followup.send(f"{team} already answered today (one-time only). Ask a mod to change it.", ephemeral=True)
+    allowed = {dc: (ign, uid) for dc, ign, uid in roster}
+    picks = [(dc, allowed[dc][0], allowed[dc][1]) for dc, _ign, _uid in picks if dc in allowed]
+    entry = _save_bgmi_air_answer(lobby, is_t3, team, interaction.user, picks)
+    await _log_bgmi_air_answer(entry)
+    if view is not None:
+        for item in view.children:
+            item.disabled = True
+        try:
+            await interaction.message.edit(view=view)
+        except Exception:
+            pass
+    names = ", ".join(ign for _dc, ign, _uid in picks) or "None of the above"
+    return await interaction.followup.send(f"✅ Saved for {team}: {names}. Locked (one-time).", ephemeral=True)
+
+
+class BgmiAirSelect(discord.ui.Select):
+    def __init__(self, lobby, is_t3, roster):
+        self.lobby, self.is_t3 = lobby, is_t3
+        if roster:
+            options = [discord.SelectOption(label=ign[:100], value=dc,
+                                            description=(f"UID {uid}"[:50] if uid else None))
+                       for dc, ign, uid in roster]
+            max_values = len(roster)
+        else:
+            options = [discord.SelectOption(label="Select teammates by IGN", value="none")]
+            max_values = 1
+        super().__init__(placeholder="Select teammates by IGN", min_values=0, max_values=max_values,
+                         options=options, custom_id=f"air_pick:{lobby}:{int(is_t3)}")
+
+    async def callback(self, interaction: discord.Interaction):
+        team = _bgmi_air_team_from_channel(interaction.channel)
+        if not team:
+            await interaction.response.defer(ephemeral=True)
+            return await interaction.followup.send("Answer from your team's captain thread.", ephemeral=True)
+        await _submit_bgmi_air(interaction, self.lobby, self.is_t3, team,
+                               [(dc, "", "") for dc in self.values], self.view)
+
+
+class BgmiAirNoneButton(discord.ui.Button):
+    def __init__(self, lobby, is_t3):
+        super().__init__(label="None of the above", style=discord.ButtonStyle.grey,
+                         custom_id=f"air_none:{lobby}:{int(is_t3)}")
+        self.lobby, self.is_t3 = lobby, is_t3
+
+    async def callback(self, interaction: discord.Interaction):
+        team = _bgmi_air_team_from_channel(interaction.channel)
+        if not team:
+            await interaction.response.defer(ephemeral=True)
+            return await interaction.followup.send("Answer from your team's captain thread.", ephemeral=True)
+        await _submit_bgmi_air(interaction, self.lobby, self.is_t3, team, [], self.view)
+
+
+class BgmiAirView(discord.ui.View):
+    def __init__(self, lobby, is_t3, roster=None, disabled=False):
+        super().__init__(timeout=None)
+        self.add_item(BgmiAirSelect(lobby, is_t3, roster or []))
+        self.add_item(BgmiAirNoneButton(lobby, is_t3))
+        if disabled:
+            for item in self.children:
+                item.disabled = True
+
+
+async def _ensure_bgmi_air_teams_for_lobby(lobby, is_t3):
+    channel = _idp_channel(lobby, is_t3)
+    if channel is None:
+        return (0, 0, 0)
+    active_by_name = {}
+    try:
+        active = await channel.guild.fetch_active_threads()
+        for t in active:
+            if t.parent_id == channel.id:
+                active_by_name[t.name] = t
+    except Exception:
+        pass
+    created = found = skipped = 0
+    for team, booker in (get_lobby_teams(lobby, is_t3) or {}).items():
+        if str(booker) == "cancelled":
+            continue
+        thread_name = f"captain {team}"[:100]
+        thread = discord.utils.get(channel.threads, name=thread_name) or active_by_name.get(thread_name)
+        if thread is None:
+            try:
+                archived = await channel.fetch_archived_threads()
+                thread = discord.utils.get(archived.threads, name=thread_name)
+                if thread is not None:
+                    await thread.edit(archived=False)
+            except Exception:
+                thread = None
+        roster = _bgmi_air_roster_with_uid(team)
+        if not roster:
+            skipped += 1
+            print(f"[bgmi-air] no roster for {team} (lobby {lobby} t3={is_t3}), skipping thread")
+            continue
+        answered = _bgmi_air_already_answered(lobby, is_t3, team)
+        starter = None
+        if thread is not None:
+            async for m in thread.history(limit=20):
+                if bot.user and m.author.id == bot.user.id and _BGMI_AIR_MARKER in m.content:
+                    starter = m
+                    break
+        if starter is None:
+            if thread is None:
+                thread = await channel.create_thread(name=thread_name,
+                                                      type=discord.ChannelType.public_thread, auto_archive_duration=1440)
+                created += 1
+            else:
+                found += 1
+            member = None
+            try:
+                member = channel.guild.get_member(int(booker)) or await channel.guild.fetch_member(int(booker))
+            except Exception:
+                member = None
+            mention = member.mention if member else ""
+            allowed = (discord.AllowedMentions(users=[member], roles=False, everyone=False)
+                       if member else discord.AllowedMentions.none())
+            await thread.send(f"{_BGMI_AIR_MARKER}\n{mention} How many of your teammates are playing from BGMI AIR?",
+                              view=BgmiAirView(lobby, is_t3, roster, answered), allowed_mentions=allowed)
+            print(f"[bgmi-air] thread ready: #{channel.name} / {thread_name}")
+        else:
+            found += 1
+            if answered:
+                try:
+                    await starter.edit(view=BgmiAirView(lobby, is_t3, roster, True))
+                except Exception:
+                    pass
+        await asyncio.sleep(0.35)
+    return (created, found, skipped)
+
+
+async def _ensure_bgmi_air_team_threads():
+    created = found = skipped = 0
+    for is_t3 in (False, True):
+        for lobby in range(1, _lobby_count(is_t3) + 1):
+            try:
+                c, f, s = await _ensure_bgmi_air_teams_for_lobby(lobby, is_t3)
+                created, found, skipped = created + c, found + f, skipped + s
+            except Exception as e:
+                print(f"[bgmi-air] lobby {lobby} t3={is_t3} ensure failed (non-fatal): {e}")
+    print(f"[bgmi-air] team threads ensured: created={created} existing={found} skipped_no_roster={skipped}")
+
+# ---------------------------------------------------------------------------
 # Mod Panel: one persistent message (post it with /modpanel) so mods can do
 # the common things in two taps instead of remembering commands.
 # ---------------------------------------------------------------------------
@@ -2992,6 +3302,12 @@ async def on_ready():
             bot.add_view(ModPanelView())  # persistent mod panel buttons survive restarts
         except Exception as e:
             print(f"[modpanel] add_view failed (non-fatal): {e}")
+        for _is_t3 in (False, True):
+            for _n in range(1, _lobby_count(_is_t3) + 1):
+                try:
+                    bot.add_view(BgmiAirView(_n, _is_t3))
+                except Exception as e:
+                    print(f"[bgmi-air] add_view failed lobby {_n} t3={_is_t3} (non-fatal): {e}")
         if cloud_state.enabled():
             try:
                 cloud_state.request_push()  # seed/refresh the cloud copy on boot
@@ -3135,6 +3451,13 @@ async def on_ready():
                     print(f"Got Exception {e} when dealing with lobby_details2 json file")
     except FileNotFoundError:
         print("lobby_details.json not found, CRITICAL PROBLEM BUT skipping...")
+
+    # BGMI AIR picker threads: one per team in every IDP channel. Runs in the
+    # background so ~200 thread creations never block startup/room tasks.
+    try:
+        asyncio.create_task(_ensure_bgmi_air_team_threads())
+    except Exception as e:
+        print(f"[bgmi-air] thread ensure scheduling failed (non-fatal): {e}")
 
     # On startup: delete claim messages for lobbies that already started,
     # re-attach ClaimSlotView to everything still unclaimed. Claims have
