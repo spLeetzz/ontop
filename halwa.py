@@ -1447,6 +1447,17 @@ class BgmiAirView(discord.ui.View):
                 item.disabled = True
 
 
+def _msg_has_air_pick(msg, lobby):
+    try:
+        for row in msg.components:
+            for child in row.children:
+                if str(getattr(child, "custom_id", "") or "").startswith(f"air_pick:{lobby}:"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 async def _ensure_bgmi_air_teams_for_lobby(lobby, is_t3):
     channel = _idp_channel(lobby, is_t3)
     if channel is None:
@@ -1482,7 +1493,7 @@ async def _ensure_bgmi_air_teams_for_lobby(lobby, is_t3):
         starter = None
         if thread is not None:
             async for m in thread.history(limit=20):
-                if bot.user and m.author.id == bot.user.id and _BGMI_AIR_MARKER in m.content:
+                if bot.user and m.author.id == bot.user.id and _msg_has_air_pick(m, lobby):
                     starter = m
                     break
         if starter is None:
@@ -1500,11 +1511,17 @@ async def _ensure_bgmi_air_teams_for_lobby(lobby, is_t3):
             mention = member.mention if member else ""
             allowed = (discord.AllowedMentions(users=[member], roles=False, everyone=False)
                        if member else discord.AllowedMentions.none())
-            await thread.send(f"{_BGMI_AIR_MARKER}\n{mention} How many of your teammates are playing from BGMI AIR?",
+            await thread.send(f"{mention} How many of your teammates are playing from BGMI AIR?",
                               view=BgmiAirView(lobby, is_t3, roster, answered), allowed_mentions=allowed)
             print(f"[bgmi-air] thread ready: #{channel.name} / {thread_name}")
         else:
             found += 1
+            if _BGMI_AIR_MARKER in starter.content:  # strip the old visible dedupe marker line
+                cleaned = starter.content.split("\n", 1)[-1].strip() or "How many of your teammates are playing from BGMI AIR?"
+                try:
+                    await starter.edit(content=cleaned, allowed_mentions=discord.AllowedMentions.none())
+                except Exception:
+                    pass
             if answered:
                 try:
                     await starter.edit(view=BgmiAirView(lobby, is_t3, roster, True))
