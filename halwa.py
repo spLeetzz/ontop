@@ -604,6 +604,20 @@ class PracticeRegistrationButton(discord.ui.Button):
         super().__init__(label=f'TRIAL REG', style=discord.ButtonStyle.primary,emoji=constants.practice_emoteid)
 
     async def callback(self, interaction: discord.Interaction):
+        if constants.BGMI_AIR_INSTEAD_OF_CAPTCHA:
+            fresh = await isAlreadyEnrolled(interaction.user.id, used2returnrowwithmessage=True)
+            if not fresh:
+                return await interaction.response.send_message(
+                    f"You're not on a team yet. You or your IGL can enroll one in <#{constants.ENROLLMENT_CHANNEL_ID}> (about 2 minutes).",
+                    ephemeral=True, delete_after=60)
+            fresh_row = fresh[1]
+            roster = _bgmi_air_roster(fresh_row)
+            return await interaction.response.send_message(
+                "**Practice (nothing is booked or recorded)**\n"
+                "Select all players from your team that will play from BGMI AIR:",
+                view=BgmiAirPracticeView(interaction.user.id, roster),
+                ephemeral=True, delete_after=120
+            )
         team_name = await validate_registration(interaction.user)
         if team_name:
             await interaction.response.send_modal(PracticeRegistrationModal())
@@ -732,12 +746,370 @@ class GroupButton(discord.ui.Button):
             return await interaction.response.send_message(
                 f"Group {self.group} is full. Cancelled slots show up in this channel to claim.",
                 ephemeral=True, delete_after=30)
+        if constants.BGMI_AIR_INSTEAD_OF_CAPTCHA:
+            fresh = await isAlreadyEnrolled(user.id, used2returnrowwithmessage=True)
+            if not fresh:
+                return await interaction.response.send_message(
+                    f"You're not on a team yet. You or your IGL can enroll one in <#{constants.ENROLLMENT_CHANNEL_ID}> (about 2 minutes).",
+                    ephemeral=True, delete_after=60)
+            fresh_row = fresh[1]
+            roster = _bgmi_air_roster(fresh_row)
+            if not roster:
+                return await interaction.response.send_message(
+                    "Couldn't find your team roster. Please reach out in help.",
+                    ephemeral=True, delete_after=30)
+            return await interaction.response.send_message(
+                f"**Group {self.group} ({_group_label(self.group, self.is_t3)}) — {fresh_row[1]}**\n"
+                "Select all players from your team that will play from BGMI AIR:",
+                view=BgmiAirBookingView(self.group, fresh_row[1], self.is_t3, user.id, roster),
+                ephemeral=True, delete_after=120
+            )
         if len(constants.captcha_question_variables) < 5:
             # Safety net: never construct the captcha modal from an empty list.
             return await interaction.response.send_message(
                 "Registration is still starting. Tap the group again in a few seconds.",
                 ephemeral=True, delete_after=15)
         await interaction.response.send_modal(GroupCaptchaModal(self.group, team_name, self.is_t3))
+
+_BGMI_AIR_CSV_FILE = "bgmi_air_answers.csv"
+_BGMI_AIR_CSV_HEADER = [
+    "date", "lobby_type", "lobby", "slot", "team",
+    "captain_dc_id", "captain", "submitted_at", "player_ign", "player_discord_id",
+]
+
+
+def _bgmi_air_roster(row):
+    roster = []
+    for dc, ign in zip(row[2::2], row[3::2]):
+        dc = str(dc or "").strip()
+        if dc:
+            roster.append((dc, str(ign or "").strip() or f"Player {len(roster) + 1}"))
+    return roster[:24]  # Discord select max is 25 options; reserve 1 for "No one"
+
+
+def _bgmi_air_build_options(roster):
+    options = [
+        discord.SelectOption(
+            label="No one",
+            value="none",
+            description="No one from your team will play from BGMI AIR",
+        )
+    ]
+    for idx, (dc, ign) in enumerate(roster):
+        options.append(discord.SelectOption(
+            label=ign[:100],
+            value=f"p:{idx}",
+        ))
+    return options
+
+
+def _record_bgmi_air_answer(lobby, slot_no, is_t3, team_name, user, picks):
+    """Append the team's BGMI AIR selection to bgmi_air_answers.csv.
+    picks is a list of (discord_id, ign) tuples (empty list means No one).
+    Returns the list of CSV rows written."""
+    now = datetime.datetime.now(tz=constants.timezone)
+    base = [
+        now.date().isoformat(),
+        "T3" if is_t3 else "Open",
+        str(lobby),
+        f"{int(slot_no):02d}" if slot_no is not None else "",
+        team_name,
+        str(user.id),
+        str(user),
+        now.isoformat(timespec="seconds"),
+    ]
+    rows = []
+    if not picks:
+        rows.append(base + ["NONE", ""])
+    else:
+        for dc, ign in picks:
+            rows.append(base + [ign, dc])
+
+    write_header = not os.path.exists(_BGMI_AIR_CSV_FILE) or os.path.getsize(_BGMI_AIR_CSV_FILE) == 0
+    with open(_BGMI_AIR_CSV_FILE, "a", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh, lineterminator="\n")
+        if write_header:
+            writer.writerow(_BGMI_AIR_CSV_HEADER)
+        writer.writerows(rows)
+    try:
+        cloud_state.request_push()
+    except Exception:
+        pass
+    return rows
+
+
+def _format_csv_lines(rows):
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerows(rows)
+    return buf.getvalue().strip()
+
+
+async def _post_bgmi_air_log(rows, has_players):
+    if not has_players:
+        return
+    try:
+        channel = bot.get_channel(constants.BGMI_AIR_LOG_CHANNEL_ID)
+        if channel is None:
+            channel = await bot.fetch_channel(constants.BGMI_AIR_LOG_CHANNEL_ID)
+        if channel is None:
+            return
+        text = _format_csv_lines(rows)
+        await channel.send(
+            f"```csv\n{text}\n```",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except Exception as e:
+        print(f"[bgmi-air] mod channel log failed (non-fatal): {e}")
+
+
+async def _send_bgmi_air_close_csv(is_t3):
+    """Send today's BGMI AIR CSV (players only + full file) to the mod channel on close."""
+    if not os.path.exists(_BGMI_AIR_CSV_FILE):
+        return
+    today = datetime.datetime.now(tz=constants.timezone).date().isoformat()
+    lobby_type = "T3" if is_t3 else "Open"
+    all_rows = []
+    air_rows = []
+    try:
+        with open(_BGMI_AIR_CSV_FILE, "r", newline="", encoding="utf-8") as fh:
+            reader = csv.reader(fh)
+            header = next(reader, None)
+            if not header:
+                return
+            for r in reader:
+                if len(r) >= 9 and r[0] == today and r[1] == lobby_type:
+                    all_rows.append(r)
+                    if r[8] != "NONE":
+                        air_rows.append(r)
+    except Exception as e:
+        print(f"[bgmi-air] reading csv failed (non-fatal): {e}")
+        return
+    if not all_rows:
+        return
+    try:
+        channel = bot.get_channel(constants.BGMI_AIR_LOG_CHANNEL_ID)
+        if channel is None:
+            channel = await bot.fetch_channel(constants.BGMI_AIR_LOG_CHANNEL_ID)
+        if channel is None:
+            return
+        filename = f"bgmi_air_{lobby_type.lower()}_{today}.csv"
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(_BGMI_AIR_CSV_HEADER)
+        writer.writerows(all_rows)
+        file_bytes = io.BytesIO(buf.getvalue().encode("utf-8"))
+        summary = (
+            f"**BGMI AIR — {lobby_type} ({today})**\n"
+            f"Teams recorded: {len({r[4] for r in all_rows})} · "
+            f"BGMI AIR players: {len(air_rows)}"
+        )
+        await channel.send(
+            summary,
+            file=discord.File(file_bytes, filename=filename),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except Exception as e:
+        print(f"[bgmi-air] close csv send failed (non-fatal): {e}")
+
+
+class BgmiAirPracticeSelect(discord.ui.Select):
+    def __init__(self, roster):
+        options = _bgmi_air_build_options(roster)
+        super().__init__(
+            placeholder="Select BGMI AIR players (or No one)",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+        self.roster = roster
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.view.user_id:
+            return await interaction.response.send_message(
+                "This dropdown is not for you.", ephemeral=True, delete_after=15
+            )
+        selected = set(self.values)
+        if "none" in selected and len(selected) > 1:
+            return await interaction.response.send_message(
+                "Pick either the players using BGMI AIR or **No one** — not both. Try again below.",
+                ephemeral=True, delete_after=20
+            )
+        if "none" in selected:
+            summary = "No one"
+        else:
+            picks = [self.roster[int(v.split(":", 1)[1])][1] for v in self.values if v.startswith("p:")]
+            summary = ", ".join(picks)
+        self.view.stop()
+        await interaction.response.edit_message(
+            content=f"\u2705 Practice done! You selected: **{summary}** (nothing was booked or recorded).",
+            view=None,
+        )
+
+
+class BgmiAirPracticeView(discord.ui.View):
+    def __init__(self, user_id, roster):
+        super().__init__(timeout=120)
+        self.user_id = user_id
+        self.add_item(BgmiAirPracticeSelect(roster))
+
+
+class BgmiAirBookingSelect(discord.ui.Select):
+    def __init__(self, group, team_name, is_t3, user_id, roster):
+        options = _bgmi_air_build_options(roster)
+        super().__init__(
+            placeholder="Select BGMI AIR players (or No one)",
+            min_values=1,
+            max_values=len(options),
+            options=options,
+        )
+        self.group = group
+        self.team_name = team_name
+        self.is_t3 = is_t3
+        self.user_id = user_id
+        self.roster = roster
+
+    async def callback(self, interaction: discord.Interaction):
+        user = interaction.user
+        user_id = user.id
+        is_t3 = self.is_t3
+
+        if user_id != self.user_id:
+            return await interaction.response.send_message(
+                "This dropdown is not for you.", ephemeral=True, delete_after=15
+            )
+        if self.view.submitted:
+            return await interaction.response.defer()
+
+        selected = set(self.values)
+        if "none" in selected and len(selected) > 1:
+            return await interaction.response.send_message(
+                "Pick either the players using BGMI AIR or **No one** — not both. Update your selection above.",
+                ephemeral=True, delete_after=20
+            )
+
+        if "none" in selected:
+            picks = []
+        else:
+            picks = [self.roster[int(v.split(":", 1)[1])] for v in self.values if v.startswith("p:")]
+
+        self.view.submitted = True
+        self.view.stop()
+        await interaction.response.edit_message(content="\u23f3 Booking your slot...", view=None)
+
+        timestamp_ms = datetime.datetime.now(tz=constants.timezone).strftime("%b %d %H:%M:%S.%f")
+        group_lobbies = _group_map(is_t3)[self.group]
+        locks = constants.group_locks2 if is_t3 else constants.group_locks
+        assigned_lobby = None
+        slot_no = None
+        outcome = None
+        team_name = self.team_name
+
+        async with locks[self.group]:
+            reg_set = _reg_set(is_t3)
+            if not _reg_open(is_t3):
+                outcome = "closed"
+            else:
+                fresh = await isAlreadyEnrolled(user_id, used2returnrowwithmessage=True)
+                if not fresh:
+                    outcome = "changed"
+                else:
+                    fresh_row = fresh[1]
+                    team_name = fresh_row[1]
+                    self.team_name = team_name
+                    if (team_name, self.group) in reg_set:
+                        outcome = "same_group"
+                    elif _groups_booked(team_name, is_t3) >= _max_groups(is_t3):
+                        outcome = "limit"
+                    else:
+                        for lobby in group_lobbies:
+                            if int(_free_slots(lobby, is_t3)) > 0:
+                                assigned_lobby = lobby
+                                break
+                        if not assigned_lobby:
+                            outcome = "full"
+                        else:
+                            lobby_dict = _lobbies(is_t3)[assigned_lobby - 1]
+                            member_ids = {str(x).strip() for x in fresh_row[2::2] if x and str(x).strip()}
+                            booker_ids = {str(v) for v in lobby_dict.values()}
+                            roster_overlap = _roster_overlaps_lobby(member_ids, lobby_dict)
+                            if team_name in lobby_dict or str(user_id) in booker_ids or roster_overlap:
+                                outcome = "same_group"
+                            else:
+                                _reg_teams(is_t3)[team_name] = fresh_row[2::2]
+                                reg_set.add((team_name, self.group))
+                                lobby_dict[team_name] = user_id
+                                slot_no = list(lobby_dict.keys()).index(team_name) + 3
+                                state_snapshot.save_state_snapshot()
+
+        if outcome == "closed":
+            return await interaction.edit_original_response(
+                content=f"{_reg_kind(is_t3)} registration closed before you finished selecting, so this booking was not made. Cancelled slots show up in this channel to claim.",
+                view=None)
+        if outcome == "same_group":
+            return await interaction.edit_original_response(
+                content=f"Your team already has a slot in Group {self.group} today.", view=None)
+        if outcome == "limit":
+            return await interaction.edit_original_response(
+                content=f"Your team is already booked in the max {_max_groups(is_t3)} group(s) for today.", view=None)
+        if outcome == "changed":
+            return await interaction.edit_original_response(
+                content="Your team was changed (deleted/updated) while you were selecting, so this booking was not saved. Please book again.",
+                view=None)
+        if outcome == "full":
+            try:
+                constants.late_attempts[_reg_key(is_t3)] = constants.late_attempts.get(_reg_key(is_t3), 0) + 1
+            except Exception:
+                pass
+            await save_timestamp_to_csv(user, timestamp_ms, group_lobbies[0], "LATE")
+            return await interaction.edit_original_response(
+                content=f"Sorry, Group {self.group} filled up just before you. Cancelled slots show up in this channel to claim.",
+                view=None)
+
+        air_text = "No one" if not picks else ", ".join(ign for _, ign in picks)
+        task1 = asyncio.create_task(
+            interaction.edit_original_response(
+                content=(
+                    f'\u2705 Booked! "{team_name}" is in Group {self.group} ({_group_label(self.group, is_t3)}), '
+                    f'Lobby {assigned_lobby}, slot {slot_no:02}.\n'
+                    f'BGMI AIR: **{air_text}**\n'
+                    f'Your slot list and room IDs will be in {_channel_ref(assigned_lobby, is_t3)}. '
+                    f'Match 1 starts {_when(get_lobby_m1_start(assigned_lobby, is_t3))}.'
+                ),
+                view=None,
+            )
+        )
+        task3 = asyncio.create_task(assign_team_to_lobby(user, assigned_lobby, is_t3))
+        task4 = asyncio.create_task(save_timestamp_to_csv(user, timestamp_ms, assigned_lobby, "BOOKED"))
+        csv_rows = []
+        try:
+            csv_rows = _record_bgmi_air_answer(assigned_lobby, slot_no, is_t3, team_name, user, picks)
+        except Exception as e:
+            print(f"[bgmi-air] csv write failed (non-fatal): {e}")
+        task5 = asyncio.create_task(_post_bgmi_air_log(csv_rows, bool(picks)))
+        await asyncio.gather(task1, task3, task4, task5)
+        try:
+            await refresh_live_slot_list(assigned_lobby, is_t3=is_t3)
+        except Exception as e:
+            print(f"[live-slots] refresh failed (non-fatal): {e}")
+
+        if len(_reg_set(is_t3)) >= _slots_limit(is_t3):
+            print(f"{_reg_kind(is_t3).upper()} REGISTRATION FULL")
+            await finalize_registration(is_t3, reason="all lobbies full")
+
+        print("Registration confirmed for user:", user_id)
+        print(f"Assigned Lobby {assigned_lobby} in Group {self.group} (BGMI AIR: {air_text})")
+
+
+class BgmiAirBookingView(discord.ui.View):
+    def __init__(self, group, team_name, is_t3, user_id, roster):
+        super().__init__(timeout=120)
+        self.submitted = False
+        self.add_item(BgmiAirBookingSelect(group, team_name, is_t3, user_id, roster))
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item):
+        print(f"[bgmi-air] booking view error for {interaction.user}: {error}")
+        await _safe_reply(interaction, "Something went wrong on our side while booking. Tap My status to check, then try again if you are not listed.", delete_after=240)
 
 class GroupCaptchaModal(discord.ui.Modal):
     def __init__(self, group, team_name, is_t3=False):
@@ -3480,6 +3852,11 @@ async def finalize_registration(is_t3, reason="closed"):
             await updates.send(embed=build_close_summary(is_t3, reason))
         except Exception as e:
             print(f"[close] summary failed (non-fatal): {e}")
+        if constants.BGMI_AIR_INSTEAD_OF_CAPTCHA:
+            try:
+                await _send_bgmi_air_close_csv(is_t3)
+            except Exception as e:
+                print(f"[close] bgmi-air csv failed (non-fatal): {e}")
         state_snapshot.save_state_snapshot()
         return True
 

@@ -51,6 +51,7 @@ CORE_FILES = (
     "lobby_details.json",
     "lobby_details2.json",
     "mod_panel.json",
+    "bgmi_air_answers.csv",
     "timestamps.csv",
     "registered_teams.csv",
     "special_registered_teams.csv",
