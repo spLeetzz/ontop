@@ -3337,6 +3337,20 @@ async def _boot_thread_sweep():
 _setup_done = False
 _snapshot_loaded = False
 
+async def _event_loop_watchdog():
+    """Detect a frozen event loop: if a 30 s sleep takes way longer, the loop
+    is blocked and commands stop responding. Log a heartbeat so the external
+    cron watchdog knows we are alive, and hard-exit so it restarts us."""
+    while True:
+        t0 = time.monotonic()
+        await asyncio.sleep(30)
+        lag = time.monotonic() - t0 - 30
+        print(f"[watchdog] ok (loop lag {lag:.1f}s)")
+        if lag > 60:
+            print(f"[watchdog] event loop blocked for {lag:.0f}s — killing process for restart")
+            command_log.flush()
+            os._exit(42)
+
 @bot.event
 async def on_ready():
     global _setup_done, _snapshot_loaded
@@ -3348,6 +3362,7 @@ async def on_ready():
         return
 
     print(f"We have logged in as {bot.user} but wait we ain't ready")
+    asyncio.create_task(_event_loop_watchdog())
 
     if not _snapshot_loaded:
         _snapshot_loaded = True
