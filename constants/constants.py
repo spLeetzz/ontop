@@ -20,6 +20,7 @@ STAFF_CHANNEL_ID = 1522643481036718131
 GROUP_LOBBY_MAP = {
     "A": [1, 2, 3, 4],
     "B": [5, 6, 7, 8],
+    "C": [9, 10],
 }
 
 GROUP_LOBBY_MAP2 = {
@@ -29,7 +30,7 @@ GROUP_LOBBY_MAP2 = {
 }
 
 group_locks = {
-    "A": asyncio.Lock(), "B": asyncio.Lock(),
+    "A": asyncio.Lock(), "B": asyncio.Lock(), "C": asyncio.Lock(),
 }
 
 group_locks2 = {
@@ -41,6 +42,7 @@ group_locks2 = {
 GROUP_LABELS = {
     "A": "3PM",
     "B": "7PM",
+    "C": "9PM"
 }
 
 GROUP_LABELS2 = {
@@ -50,7 +52,7 @@ GROUP_LABELS2 = {
 }
 
 # Other constants
-MAX_GROUP_REGISTRATIONS = 2  # max groups a team can register in (open registration) = 1 lobby per group
+MAX_GROUP_REGISTRATIONS = 3  # max groups a team can register in (open registration) = 1 lobby per group
 MAX_T3_GROUP_REGISTRATIONS = 1  # max groups a team can register in (T3 registration) = 1 lobby max per day
 
 # Command audit log: buffered in memory, written to command_log.txt this often
@@ -58,13 +60,13 @@ COMMAND_LOG_FLUSH_MINUTES = 5
 
 # Cancel slot deadlines (IST, 24hr format), team can cancel until this time
 CANCEL_DEADLINES = {
-    "A": "14:30", "B": "18:30",
+    "A": "14:30", "B": "18:30", "C": "20:40",
 }
 CANCEL_DEADLINES_T3 = {
     "A": "14:30", "B": "18:30", "C": "20:30"
 }
 
-SLOTS_LIMIT = 160
+SLOTS_LIMIT = 200
 LOBBY_SIZE = 20
 REQUIRED_ROLE_NAME = "T3 verified"
 GUILD_ID = 1187405344226426930
@@ -168,6 +170,16 @@ match_schedule = {
         1: {"idt": "7:30 PM", "st": "7:35 PM", "map": "RONDO"},
         2: {"idt": "8:10 PM", "st": "8:15 PM", "map": "ERANGEL"},
         3: {"idt": "8:50 PM", "st": "8:55 PM", "map": "MIRAMAR"}
+    },
+    9: {
+        1: {"idt": "9:10 PM", "st": "9:15 PM", "map": "RONDO"},
+        2: {"idt": "9:50 PM", "st": "9:55 PM", "map": "ERANGEL"},
+        3: {"idt": "10:30 PM", "st": "10:35 PM", "map": "MIRAMAR"}
+    },
+    10: {
+        1: {"idt": "9:20 PM", "st": "9:25 PM", "map": "RONDO"},
+        2: {"idt": "10:00 PM", "st": "10:05 PM", "map": "ERANGEL"},
+        3: {"idt": "10:40 PM", "st": "10:45 PM", "map": "MIRAMAR"}
     }
 }
 match_schedule_t3 = {

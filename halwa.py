@@ -496,7 +496,7 @@ def _reg_header(is_t3, live):
 
 def reg_base_description(is_t3=False, live=False):
     enroll = constants.ENROLLMENT_CHANNEL_ID
-    per = "1 lobby per day" if is_t3 else "1 lobby per group, so a team can register in both groups"
+    per = "1 lobby per day" if is_t3 else "1 lobby per group, so a team can register in all three groups"
     intro = "" if is_t3 else "*Hey Wanderer, can I lurk on you :>*\n\n"
     return f'''{intro}{_reg_header(is_t3, live)}
 
